@@ -19,6 +19,7 @@ import {
   MagnifyingGlassIcon,
   PlusIcon,
   TrashIcon,
+  VerifiedIcon,
   XIcon,
 } from "@/components/icons"
 import { ShimmerText } from "@/components/shimmer-text"
@@ -33,6 +34,12 @@ import {
   integrationHeaders,
 } from "@/lib/integrations"
 import type { Integration, IntegrationCategory } from "@/lib/integrations"
+import { REGISTRY_PREFIX, publisherOf } from "@/lib/mcp-registry"
+import {
+  getMcpRegistryServer,
+  getPopularMcps,
+  searchMcpRegistry,
+} from "@/lib/registry-fns"
 import type { Connection, ConnectionTool } from "@/lib/types"
 
 const LINK =
@@ -75,6 +82,96 @@ function useItems(): Item[] {
     }
     return items
   }, [hub.state.connections])
+}
+
+/**
+ * Registry entries seen in this tab, by id, so opening one from the list
+ * needs no second request.
+ */
+const registrySeen = new Map<string, Integration>()
+
+/**
+ * Servers from the open MCP Registry matching the search, read on the
+ * server (the registry sends no CORS headers). An empty query browses.
+ */
+function useRegistry(query: string, enabled: boolean) {
+  const [results, setResults] = useState<Integration[]>([])
+  const [cursor, setCursor] = useState<string | undefined>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const run = useRef(0)
+
+  async function load(more: boolean) {
+    const id = ++run.current
+    setLoading(true)
+    setError(null)
+    try {
+      const page = await searchMcpRegistry({
+        data: { query, ...(more && cursor ? { cursor } : {}) },
+      })
+      if (id !== run.current) return
+      for (const item of page.results) registrySeen.set(item.id, item)
+      setResults((prev) => {
+        if (!more) return page.results
+        const ids = new Set(prev.map((i) => i.id))
+        return [...prev, ...page.results.filter((i) => !ids.has(i.id))]
+      })
+      setCursor(page.cursor)
+    } catch (err) {
+      if (id !== run.current) return
+      setError(
+        err instanceof Error ? err.message : "Could not reach the MCP Registry."
+      )
+    } finally {
+      if (id === run.current) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!enabled) {
+      run.current++
+      setResults([])
+      setCursor(undefined)
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    // Wait for a pause in typing before asking.
+    const timer = setTimeout(() => void load(false), 300)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, enabled])
+
+  return {
+    results,
+    loading,
+    error,
+    more: cursor && !loading ? () => void load(true) : undefined,
+  }
+}
+
+/** Loaded once per tab: the list only changes with a deploy. */
+let popularLoaded: Integration[] | null = null
+
+/** Popular services' own servers from the registry (POPULAR_REGISTRY). */
+function usePopular() {
+  const [popular, setPopular] = useState(popularLoaded)
+  useEffect(() => {
+    if (popularLoaded) return
+    let live = true
+    getPopularMcps()
+      .then((items) => {
+        popularLoaded = items
+        for (const item of items) registrySeen.set(item.id, item)
+        if (live) setPopular(items)
+      })
+      // Without the registry the checked catalog still stands on its own.
+      .catch(() => live && setPopular([]))
+    return () => {
+      live = false
+    }
+  }, [])
+  return popular
 }
 
 const ready = (c?: Connection) => c?.status === "ready"
@@ -159,8 +256,9 @@ function Tile({ item, onOpen }: { item: Item; onOpen: () => void }) {
   const [adding, setAdding] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const name = integration?.name ?? connection!.name
-  const description =
-    integration?.description ?? `Custom server · ${hostOf(connection!.url)}`
+  const description = integration
+    ? integration.description || integration.site
+    : `Custom server · ${hostOf(connection!.url)}`
 
   async function connect() {
     if (!integration) return
@@ -200,8 +298,20 @@ function Tile({ item, onOpen }: { item: Item; onOpen: () => void }) {
         />
       </span>
       <div className="pointer-events-none min-w-0 flex-1">
-        <p className="truncate text-sm text-kumo-default">{name}</p>
-        <p className="mt-0.5 max-w-[75%] text-xs text-pretty text-kumo-subtle">
+        <p className="flex items-center gap-1.5 text-sm text-kumo-default">
+          <span className="truncate">{name}</span>
+          {integration?.registry?.official ? (
+            <span
+              role="img"
+              aria-label="Verified"
+              title="Verified: the publisher owns this server's domain"
+              className="shrink-0 text-kumo-subtle"
+            >
+              <VerifiedIcon size={15} />
+            </span>
+          ) : null}
+        </p>
+        <p className="mt-0.5 line-clamp-2 max-w-[75%] text-xs text-pretty text-kumo-subtle">
           {error ? (
             <span className="text-kumo-danger">{error}</span>
           ) : (
@@ -240,13 +350,48 @@ function Tile({ item, onOpen }: { item: Item; onOpen: () => void }) {
 }
 
 function Catalog({ onOpen }: { onOpen: (page: string) => void }) {
+  const hub = useHub()
   const items = useItems()
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<Filter>("all")
-  const added = items.filter((i) => i.connection)
   const q = query.trim()
 
-  const visible = items.filter(
+  // Popular servers from the registry sit in the same sections as ours.
+  const popular = usePopular()
+  const popularItems: Item[] = (popular ?? []).map((integration) => ({
+    key: integration.id,
+    integration,
+    connection: hub.state.connections.find((c) =>
+      sameEndpoint(c.url, integration.url)
+    ),
+  }))
+  const all: Item[] = [
+    // A connected popular server shows as itself, not as a custom server.
+    ...items.filter(
+      (i) =>
+        i.integration ||
+        !popularItems.some((p) => p.connection?.id === i.connection.id)
+    ),
+    ...popularItems,
+  ]
+  const added = all.filter((i) => i.connection)
+
+  // A search also reads the rest of the open registry.
+  const registryOn = filter === "all" && q.length >= 2
+  const registry = useRegistry(q, registryOn)
+  const registryItems: Item[] = registry.results
+    .filter((r) => !all.some((i) => i.key === r.id))
+    .map((integration) => ({
+      key: integration.id,
+      integration,
+      connection: hub.state.connections.find((c) =>
+        sameEndpoint(c.url, integration.url)
+      ),
+    }))
+  const registryEmpty =
+    !registry.loading && !registry.error && registryItems.length === 0
+
+  const visible = all.filter(
     (item) =>
       matches(item, q) &&
       (filter === "all" ||
@@ -255,7 +400,7 @@ function Catalog({ onOpen }: { onOpen: (page: string) => void }) {
           : item.integration?.category === filter))
   )
 
-  // Searching reads across every category, so the grouping drops away.
+  // Searching reads across every section, so the grouping drops away.
   const grouped = filter === "all" && !q
   const sections: { title?: string; items: Item[] }[] = grouped
     ? [
@@ -267,7 +412,9 @@ function Catalog({ onOpen }: { onOpen: (page: string) => void }) {
           ),
         })),
       ].filter((s) => s.items.length > 0)
-    : [{ items: visible }]
+    : [{ items: [...visible, ...registryItems] }].filter(
+        (s) => s.items.length > 0 || registryOn
+      )
 
   const open = (item: Item) =>
     onOpen(item.integration ? item.integration.id : customId(item.connection!))
@@ -323,7 +470,7 @@ function Catalog({ onOpen }: { onOpen: (page: string) => void }) {
         </div>
       </div>
 
-      {visible.length === 0 ? (
+      {visible.length === 0 && (!registryOn || registryEmpty) ? (
         <div className="rounded-2xl px-6 py-10 text-center outline outline-1 -outline-offset-1 outline-black/[0.06]">
           <p className="text-sm text-kumo-default">
             {q ? `Nothing matches “${q}”` : "Nothing here yet"}
@@ -352,12 +499,31 @@ function Catalog({ onOpen }: { onOpen: (page: string) => void }) {
               {section.items.map((item) => (
                 <Tile key={item.key} item={item} onOpen={() => open(item)} />
               ))}
+              {grouped ? null : registry.loading ? (
+                <EmptyRow>
+                  <ShimmerText text="Searching more servers" />
+                </EmptyRow>
+              ) : registry.error ? (
+                <EmptyRow>
+                  <span className="text-kumo-danger">{registry.error}</span>
+                </EmptyRow>
+              ) : registry.more ? (
+                <li className="border-t border-kumo-line">
+                  <button
+                    type="button"
+                    onClick={registry.more}
+                    className="flex min-h-12 w-full items-center justify-center text-sm text-kumo-default outline-none hover:bg-(--fill-hover) focus-visible:bg-(--fill-hover)"
+                  >
+                    Show more
+                  </button>
+                </li>
+              ) : null}
             </Group>
           ))}
         </div>
       )}
 
-      {visible.length === 0 ? null : (
+      {visible.length === 0 && (!registryOn || registryEmpty) ? null : (
         <Group
           title="Something else"
           hint={
@@ -709,9 +875,23 @@ function AppPage({
         </div>
       </div>
 
-      {integration ? (
+      {integration?.description ? (
         <p className="px-1.5 text-[15px] text-pretty text-kumo-default">
           {integration.description}
+        </p>
+      ) : null}
+
+      {integration?.registry &&
+      !integration.registry.official &&
+      !connection ? (
+        <p className="rounded-2xl bg-(--fill-hover) px-4 py-3 text-sm text-pretty text-kumo-subtle">
+          From the MCP Registry, published by{" "}
+          <span className="text-kumo-default">
+            {publisherOf(integration.registry.name)}
+          </span>
+          . Its domain is not verified, so it may not be run by the service it
+          names. Bots will send it whatever its tools ask for, so connect it
+          only if you trust who runs it.
         </p>
       ) : null}
 
@@ -774,9 +954,20 @@ function AppPage({
               <span className="shrink-0 text-sm text-kumo-subtle">
                 {integration.auth === "oauth"
                   ? `Your ${integration.name} account`
-                  : SIGN_IN_LABEL[integration.auth]}
+                  : integration.registry && integration.auth === "none"
+                    ? "Signs in if it asks"
+                    : SIGN_IN_LABEL[integration.auth]}
               </span>
             </Row>
+            {integration.registry ? (
+              <Row label="Published by">
+                <span className="min-w-0 truncate text-sm text-kumo-subtle">
+                  {integration.registry.official
+                    ? `${publisherOf(integration.registry.name)} (verified)`
+                    : publisherOf(integration.registry.name)}
+                </span>
+              </Row>
+            ) : null}
           </>
         ) : null}
         <Row
@@ -793,7 +984,7 @@ function AppPage({
               rel="noreferrer noopener"
               className="flex min-h-14 items-center justify-between gap-4 py-3 pr-4 pl-4 text-sm text-kumo-default outline-none hover:bg-(--fill-hover) focus-visible:bg-(--fill-hover)"
             >
-              Documentation
+              {integration.registry ? "Learn more" : "Documentation"}
               <ArrowSquareOutIcon size={14} className="text-kumo-subtle" />
             </a>
           </li>
@@ -1014,6 +1205,39 @@ function CustomServer({
 
 // ---------------------------------------------------------------------------
 
+/**
+ * A registry server's page: from the list this tab already loaded, else
+ * from the registry. Undefined while loading, null when it is gone.
+ */
+function useRegistryPage(app: string | undefined) {
+  const name = app?.startsWith(REGISTRY_PREFIX)
+    ? app.slice(REGISTRY_PREFIX.length)
+    : undefined
+  const [fetched, setFetched] = useState<{
+    name: string
+    item: Integration | null
+  } | null>(null)
+  const seen = app ? registrySeen.get(app) : undefined
+
+  useEffect(() => {
+    if (!name || seen || fetched?.name === name) return
+    let live = true
+    getMcpRegistryServer({ data: { name } })
+      .then((item) => {
+        if (item) registrySeen.set(item.id, item)
+        if (live) setFetched({ name, item })
+      })
+      .catch(() => live && setFetched({ name, item: null }))
+    return () => {
+      live = false
+    }
+  }, [name, seen, fetched?.name])
+
+  if (!name) return null
+  if (seen) return seen
+  return fetched?.name === name ? fetched.item : undefined
+}
+
 export function IntegrationsSettings({
   app,
   error,
@@ -1049,7 +1273,9 @@ export function IntegrationsSettings({
       search: { tab: "integrations", ...(page ? { app: page } : {}) },
     })
 
-  const integration = INTEGRATIONS.find((i) => i.id === app)
+  const fromRegistry = useRegistryPage(app)
+  const integration =
+    INTEGRATIONS.find((i) => i.id === app) ?? fromRegistry ?? undefined
   const connection = integration
     ? hub.state.connections.find((c) => sameEndpoint(c.url, integration.url))
     : hub.state.connections.find((c) => app === customId(c))
@@ -1072,6 +1298,11 @@ export function IntegrationsSettings({
             go(match ? match.id : customId(c))
           }}
         />
+      ) : app?.startsWith(REGISTRY_PREFIX) && fromRegistry === undefined ? (
+        <div className="space-y-6">
+          <BackLink onBack={() => go()} />
+          <ShimmerText text="Loading" className="px-1.5 text-sm" />
+        </div>
       ) : integration || connection ? (
         <AppPage
           key={app}

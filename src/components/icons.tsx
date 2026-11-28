@@ -56,6 +56,7 @@ import {
   PlayIcon as Play,
   ArrowLeft01Icon as ChevronLeft,
   CheckmarkCircle02Icon as CheckCircle,
+  CheckmarkBadge01Icon as CheckBadge,
   MinusSignIcon as Minus,
   ShoppingBag01Icon as ShoppingBag,
   StarIcon as Star,
@@ -112,6 +113,7 @@ export const CaretRightIcon = icon(ChevronRight, "CaretRightIcon")
 export const ChalkboardTeacherIcon = icon(Teaching, "ChalkboardTeacherIcon")
 export const CheckIcon = icon(Tick, "CheckIcon")
 export const CheckCircleIcon = icon(CheckCircle, "CheckCircleIcon")
+export const VerifiedIcon = icon(CheckBadge, "VerifiedIcon")
 export const ClockIcon = icon(Clock, "ClockIcon")
 export const CopyIcon = icon(Copy, "CopyIcon")
 export const ReplyIcon = icon(ArrowTurnBackward, "ReplyIcon")
