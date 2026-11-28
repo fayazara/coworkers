@@ -305,9 +305,9 @@ function Tile({ item, onOpen }: { item: Item; onOpen: () => void }) {
               role="img"
               aria-label="Verified"
               title="Verified: the publisher owns this server's domain"
-              className="shrink-0 text-kumo-subtle"
+              className="shrink-0 text-neutral-400 dark:text-neutral-500"
             >
-              <VerifiedIcon size={15} />
+              <VerifiedIcon size={16} />
             </span>
           ) : null}
         </p>
