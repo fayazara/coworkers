@@ -339,3 +339,108 @@ export function isEmptyPreview(preview: CallPreview) {
     preview.kind === "fields" && preview.rows.length === 0 && !preview.extra
   )
 }
+
+/** One field the user can edit on a draft card before it goes out. */
+export interface DraftField {
+  key: "to" | "cc" | "subject" | "body"
+  /** The argument it writes to, e.g. "text" for an app whose body is `text`. */
+  arg: string
+  value: string
+}
+
+export interface Draft {
+  /** For an app tool: the connection it goes through, to show its name. */
+  connectionId?: string
+  /** For a reply: what it answers. */
+  inReplyTo?: string
+  fields: DraftField[]
+}
+
+const BODY_KEYS = ["body", "text", "content", "message"]
+
+/** The arguments a call sends, unwrapped from app_tool_call. */
+function callArgs(name: string, input: Input) {
+  const tool = bareName(name)
+  if (tool === "app_tool_call") {
+    return {
+      tool: bareName(text(input.tool)),
+      args: isObject(input.args) ? input.args : {},
+    }
+  }
+  return { tool, args: input }
+}
+
+/**
+ * An outgoing message the user can edit in place: the bot's own email or an
+ * app tool shaped like one. Null for anything else, which keeps the plain
+ * approval card. Only plain-text fields are offered; HTML is dropped once
+ * the body changes (see applyDraftEdits).
+ */
+export function draftOf(name: string, input: Input): Draft | null {
+  const preview = previewOf(name, input)
+  if (preview.kind !== "email") return null
+  const { tool, args } = callArgs(name, input)
+  const bodyArg = BODY_KEYS.find((k) => typeof args[k] === "string")
+  if (!bodyArg) return null
+  const fields: DraftField[] = []
+  for (const key of ["to", "cc"] as const) {
+    if (
+      key in args &&
+      (typeof args[key] === "string" || Array.isArray(args[key]))
+    ) {
+      fields.push({ key, arg: key, value: addresses(args[key]).join(", ") })
+    }
+  }
+  if (typeof args.subject === "string") {
+    fields.push({ key: "subject", arg: "subject", value: args.subject })
+  }
+  fields.push({ key: "body", arg: bodyArg, value: String(args[bodyArg]) })
+  const connectionId = connectionOf(
+    bareName(name) === "app_tool_call" ? text(input.tool) : name
+  )
+  return {
+    ...(connectionId ? { connectionId } : {}),
+    inReplyTo: preview.inReplyTo,
+    fields:
+      tool === "reply_email" ? fields.filter((f) => f.key === "body") : fields,
+  }
+}
+
+/** `tool_c<connectionId>_send_message` → the connection id. */
+function connectionOf(name: string) {
+  return /^tool_c([^_]+)_/.exec(name)?.[1]
+}
+
+/**
+ * The call's input with the user's edits applied. Only fields the draft
+ * offers are taken; address lists stay lists. A changed body drops the HTML
+ * version, which would still say the old thing.
+ */
+export function applyDraftEdits(
+  name: string,
+  input: Input,
+  edits: Partial<Record<DraftField["key"], string>>
+): Input {
+  const draft = draftOf(name, input)
+  if (!draft) return input
+  const wrapped = bareName(name) === "app_tool_call"
+  const args: Input = { ...(wrapped ? (input.args as Input) : input) }
+  let changed = false
+  for (const field of draft.fields) {
+    const next = edits[field.key]
+    if (typeof next !== "string" || next === field.value) continue
+    changed = true
+    if (field.key === "to" || field.key === "cc") {
+      const list = next
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+      args[field.arg] = Array.isArray(args[field.arg]) ? list : list.join(", ")
+    } else {
+      args[field.arg] = next
+    }
+    if (field.key === "body") delete args.html
+  }
+  if (!changed) return input
+  return wrapped ? { ...input, args } : args
+}

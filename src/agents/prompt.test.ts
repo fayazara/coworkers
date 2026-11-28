@@ -1,6 +1,13 @@
 import type { ModelMessage } from "ai"
 import { describe, expect, it } from "vitest"
-import { scriptPrompt, withSentTimes } from "./prompt"
+import {
+  GREETING,
+  GREETING_KNOWN,
+  firstLookPrompt,
+  greetingFor,
+  scriptPrompt,
+  withSentTimes,
+} from "./prompt"
 
 const AT = Date.UTC(2026, 9, 26, 5, 41)
 
@@ -88,5 +95,24 @@ describe("scriptPrompt", () => {
     expect(text).toContain("did not finish: it stopped responding")
     expect(text).toContain("check their effects")
     expect(text).toContain("background turn")
+  })
+})
+
+describe("greetingFor", () => {
+  it("says it knows the user only when shared memory has something", () => {
+    expect(greetingFor("")).toBe(GREETING)
+    expect(greetingFor("  ")).toBe(GREETING)
+    expect(greetingFor("- Works at Cloudflare")).toBe(GREETING_KNOWN)
+  })
+})
+
+describe("firstLookPrompt", () => {
+  it("names the apps, the budget, the read-only rule and the closing card", () => {
+    const text = firstLookPrompt(["Gmail", "Linear"])
+    expect(text).toContain("Gmail, Linear")
+    expect(text).toContain("read-only")
+    expect(text).toContain("At most 20")
+    expect(text).toContain("remember_for_all_bots")
+    expect(text).toContain("ask_user")
   })
 })

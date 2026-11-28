@@ -22,6 +22,14 @@ import curl from "@cloudflare/computer/shell/curl"
 import jq from "@cloudflare/computer/shell/jq"
 import { createAITools } from "@cloudflare/computer/tools/ai-sdk"
 import { ExecQueues, execLane } from "./exec-queue"
+import {
+  excerptOf,
+  reactionsNote,
+  replyNote,
+  withReaction,
+} from "@/lib/reactions"
+import type { UnseenReaction } from "@/lib/reactions"
+import { firstLookPolicy } from "./first-look"
 import { Think } from "@cloudflare/think"
 import type {
   ChatResponseResult,
@@ -62,11 +70,15 @@ import { z } from "zod"
 import {
   DEFAULT_PROACTIVE,
   DEFAULT_RULES,
+  DISLIKE_REASONS,
   NEW_BOT_NAME,
   NO_UPDATE,
+  REACTIONS,
   appPath,
 } from "@/lib/types"
 import type {
+  DislikeReason,
+  Reaction,
   ActionClass,
   AppCatalog,
   AppLink,
@@ -134,7 +146,8 @@ import type {
   AppLiveMessage,
 } from "./apps-runtime"
 import {
-  GREETING,
+  firstLookPrompt,
+  greetingFor,
   SOUL,
   appEventPrompt,
   checkInPrompt,
@@ -194,6 +207,8 @@ import {
 } from "./shop"
 import { toMinorUnits } from "@/lib/shop"
 import { choiceOptions } from "@/lib/choices"
+import { applyDraftEdits, draftOf } from "@/lib/call-preview"
+import type { DraftField } from "@/lib/call-preview"
 import { SurfaceStore } from "./surface-store"
 import { describeCatalog } from "@/lib/surface/describe"
 import {
@@ -334,6 +349,7 @@ const READ_ONLY_TOOLS = new Set([
   "search_history",
   "read_history",
   "ask_user",
+  "offer_next_steps",
   "shell_job",
   "script_wait",
   "was_reported",
@@ -1161,14 +1177,21 @@ export class BotAgent extends Think<Env, BotState> {
         this.workspace.fs.mkdir(`/workspace/${dir}`, { recursive: true })
       )
     )
+    // A bot made after others saved facts about the user says it knows
+    // them. The starter card under the greeting does the rest.
+    const greeting = greetingFor(
+      await this.hub()
+        .then((hub) => hub.sharedMemory())
+        .catch(() => "")
+    )
     await this.addMessages([
       {
         id: crypto.randomUUID(),
         role: "assistant",
-        parts: [{ type: "text", text: GREETING }],
+        parts: [{ type: "text", text: greeting }],
       },
     ])
-    await this.report({ preview: GREETING })
+    await this.report({ preview: greeting })
     // Browser sessions that outlive their idle window are reclaimed here.
     await this.scheduleEvery(30 * 60, "sweepBrowser")
   }
@@ -1274,6 +1297,29 @@ export class BotAgent extends Think<Env, BotState> {
       metaOf(this.messages.findLast((m) => m.role === "user")).background ===
       true
     )
+  }
+
+  /**
+   * The new bot's first look at the user's apps, started from the starter
+   * card. It reads only, so the card's "nothing gets sent or changed"
+   * holds, until the user picks something from the bot's ask_user card:
+   * that is the go-ahead, and the rest of the turn works normally.
+   */
+  private firstLookActive() {
+    const trigger = this.messages.findLastIndex((m) => m.role === "user")
+    if (trigger === -1) return false
+    if (metaOf(this.messages[trigger]).origin?.kind !== "first-look") {
+      return false
+    }
+    return !this.messages
+      .slice(trigger + 1)
+      .some((m) =>
+        m.parts.some(
+          (p) =>
+            p.type === "tool-ask_user" &&
+            (p as { state?: string }).state === "output-available"
+        )
+      )
   }
 
   private inbound(): BotInbound {
@@ -1438,9 +1484,17 @@ export class BotAgent extends Think<Env, BotState> {
       })),
       surfaces: this.surfaces.open().slice(0, 15).map(surfaceLine),
     })
+    // Reactions since the last turn, read once.
+    const reactions = reactionsNote(this.unseenReactions())
+    this.ctx.storage.kv.delete("reactions_unseen")
+    const firstLook = this.firstLookActive()
+      ? `\n\n${firstLookPrompt(
+          catalog.apps.filter((a) => a.status === "ready").map((a) => a.name)
+        )}`
+      : ""
     return {
       model: this.turnModel(),
-      instructions: `${system}\n\n${context}`,
+      instructions: `${system}\n\n${context}${firstLook}${reactions ? `\n\n${reactions}` : ""}`,
       messages: withSentTimes(
         ctx.messages,
         this.messages.filter((m) => m.role === "user").map((m) => metaOf(m).at),
@@ -1448,8 +1502,12 @@ export class BotAgent extends Think<Env, BotState> {
         this.messages
           .filter((m) => m.role === "user")
           .map((m) => {
-            const pick = metaOf(m).pick
-            return pick ? pickNote(pick) : undefined
+            const meta = metaOf(m)
+            const notes = [
+              meta.pick ? pickNote(meta.pick) : undefined,
+              replyNote(meta.replyTo),
+            ].filter(Boolean)
+            return notes.length ? notes.join("\n") : undefined
           })
       ),
       tools: this.#appTools,
@@ -1524,7 +1582,24 @@ export class BotAgent extends Think<Env, BotState> {
    */
   private decide(toolName: string): RulePolicy {
     const policy = this.policyFor(toolName)
-    if (policy === "block" || !this.isBackgroundTurn()) return policy
+    if (policy === "block") return policy
+    // With email off there is nothing to approve: fail at once with the
+    // reason, rather than show a draft card that fails after Send.
+    if (
+      (toolName === "send_email" || toolName === "reply_email") &&
+      "error" in this.senderAddress()
+    ) {
+      return "allow"
+    }
+    if (this.firstLookActive()) {
+      return firstLookPolicy(policy, {
+        appTool: this.#appToolNames.has(toolName),
+        readOnlyApp: this.#readOnlyAppTools.has(toolName),
+        readOnly: READ_ONLY_TOOLS.has(toolName),
+        cls: TOOL_CLASS[toolName],
+      })
+    }
+    if (!this.isBackgroundTurn()) return policy
     if (this.#readOnlyAppTools.has(toolName)) return "allow"
     if (
       this.#appToolNames.has(toolName) &&
@@ -2332,6 +2407,31 @@ export class BotAgent extends Think<Env, BotState> {
                 note: "They confirmed without picking an option.",
               }
         },
+      }),
+
+      offer_next_steps: tool({
+        description:
+          "Offer the user one to three obvious follow-ups as buttons under your reply, after you finished something: 'Watch for a reply' after sending an email, 'Remind me Friday', 'Draft the LinkedIn version'. Tapping one sends its prompt to you as their message. It does not wait: call it last, after your reply text. Skip it when there is no clear next step, and in background work.",
+        inputSchema: z.object({
+          steps: z
+            .array(
+              z.object({
+                label: z
+                  .string()
+                  .max(40)
+                  .describe("The button, 2 to 5 words: 'Watch for a reply'"),
+                prompt: z
+                  .string()
+                  .max(300)
+                  .describe(
+                    "What it sends you, in the user's voice: 'Watch for Zeke's reply and tell me when it comes in.'"
+                  ),
+              })
+            )
+            .min(1)
+            .max(3),
+        }),
+        execute: async ({ steps }) => ({ offered: steps.length }),
       }),
 
       show_surface: tool({
@@ -4609,6 +4709,21 @@ export class BotAgent extends Think<Env, BotState> {
 
   override beforeToolCall(ctx: ToolCallContext): ToolCallDecision | void {
     this.#lastActivity = Date.now()
+    // The user edited this message on its draft card before approving it.
+    const editKey = `draft:${ctx.toolCallId}`
+    const edits =
+      this.ctx.storage.kv.get<Partial<Record<DraftField["key"], string>>>(
+        editKey
+      )
+    let edited: Record<string, unknown> | undefined
+    if (edits) {
+      this.ctx.storage.kv.delete(editKey)
+      edited = applyDraftEdits(
+        ctx.toolName,
+        (ctx.input ?? {}) as Record<string, unknown>,
+        edits
+      )
+    }
     // Waiting on a job repeats the same call by design.
     const looping =
       ctx.toolName === "shell_job"
@@ -4631,12 +4746,15 @@ export class BotAgent extends Think<Env, BotState> {
         reason:
           this.policyFor(ruled) === "block"
             ? "The user has blocked this kind of action for you. Tell them what you wanted to do instead of retrying."
-            : "This is background work and this action needs the user's approval, which they cannot give right now. Do not retry. If it matters, tell them what you would do.",
+            : this.firstLookActive()
+              ? "This is your read-only first look: nothing may be sent or changed until the user picks something from your ask_user card. Offer it there instead."
+              : "This is background work and this action needs the user's approval, which they cannot give right now. Do not retry. If it matters, tell them what you would do.",
       }
     }
     if (ctx.toolName !== "set_name" && ctx.toolName !== "set_context") {
       void this.setStatus("working")
     }
+    if (edited) return { action: "allow", input: edited }
   }
 
   override afterToolCall(ctx: ToolCallResultContext) {
@@ -5205,6 +5323,97 @@ export class BotAgent extends Think<Env, BotState> {
     if (!options.includes(option))
       throw new Error("That is not one of the options.")
     this.ctx.storage.kv.put(`choice:${toolCallId}`, option)
+  }
+
+  /**
+   * Called by a draft card, just before it approves the call: the user's
+   * edits to the message (to, cc, subject, body). beforeToolCall applies
+   * them when the approved call runs.
+   */
+  @callable()
+  async answerDraft(toolCallId: string, edits: Record<string, unknown>) {
+    const part = this.messages
+      .flatMap((m) => m.parts)
+      .find((p) => (p as { toolCallId?: string }).toolCallId === toolCallId) as
+      | {
+          type: string
+          toolName?: string
+          state?: string
+          input?: Record<string, unknown>
+        }
+      | undefined
+    if (!part || part.state !== "approval-requested") {
+      throw new Error("That draft is no longer waiting.")
+    }
+    const name =
+      part.type === "dynamic-tool"
+        ? (part.toolName ?? "")
+        : part.type.replace(/^tool-/, "")
+    const draft = draftOf(name, part.input ?? {})
+    if (!draft) throw new Error("That is not a draft.")
+    const keys = new Set(draft.fields.map((f) => f.key))
+    const clean = Object.fromEntries(
+      Object.entries(edits).filter(
+        ([key, value]) =>
+          keys.has(key as DraftField["key"]) &&
+          typeof value === "string" &&
+          value.length <= 20_000
+      )
+    )
+    this.ctx.storage.kv.put(`draft:${toolCallId}`, clean)
+  }
+
+  /**
+   * The user reacted to one of this bot's messages (or took a reaction
+   * back). It is shown at once and reaches the model on its next turn.
+   */
+  @callable()
+  async react(messageId: string, emoji: Reaction | null) {
+    const message = this.messages.find((m) => m.id === messageId)
+    if (!message || message.role !== "assistant") {
+      throw new Error("That message is gone.")
+    }
+    if (emoji !== null && !REACTIONS.includes(emoji)) {
+      throw new Error("Not a reaction.")
+    }
+    this.setState({
+      ...this.state,
+      reactions: withReaction(
+        this.state.reactions,
+        messageId,
+        emoji ? { emoji } : null
+      ),
+    })
+    const unseen = this.unseenReactions().filter(
+      (r) => r.messageId !== messageId
+    )
+    if (emoji) {
+      unseen.push({ messageId, emoji, excerpt: excerptOf(textOf(message)) })
+    }
+    this.ctx.storage.kv.put("reactions_unseen", unseen.slice(-20))
+  }
+
+  /** Why the user gave a 👎: one of the quick answers under it. */
+  @callable()
+  async reactionReason(messageId: string, reason: DislikeReason) {
+    const current = this.state.reactions?.[messageId]
+    if (current?.emoji !== "👎") throw new Error("That message has no 👎.")
+    if (!DISLIKE_REASONS.includes(reason)) throw new Error("Not a reason.")
+    this.setState({
+      ...this.state,
+      reactions: withReaction(this.state.reactions, messageId, {
+        ...current,
+        reason,
+      }),
+    })
+    const unseen = this.unseenReactions()
+    const entry = unseen.find((r) => r.messageId === messageId)
+    if (entry) entry.reason = reason
+    this.ctx.storage.kv.put("reactions_unseen", unseen)
+  }
+
+  private unseenReactions(): UnseenReaction[] {
+    return this.ctx.storage.kv.get<UnseenReaction[]>("reactions_unseen") ?? []
   }
 
   /** The newest reply's parts that wait on the user, for the sidebar. */
@@ -6760,7 +6969,14 @@ export class BotAgent extends Think<Env, BotState> {
         ...(message.html?.trim() ? { html: message.html } : {}),
         headers: message.headers,
       })
-      return { sent: true, messageId: result.messageId }
+      // Where it went and what it said: the user may have edited the draft
+      // card, so this can differ from what the model wrote.
+      return {
+        sent: true,
+        to: message.to,
+        subject: message.subject,
+        messageId: result.messageId,
+      }
     } catch (err) {
       return {
         sent: false,

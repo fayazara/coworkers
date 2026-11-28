@@ -42,12 +42,19 @@ import {
   droppedFromFront,
   withEarlier,
 } from "@/lib/transcript-window"
-import { botInstanceName } from "@/lib/types"
+import { NEW_BOT_NAME, botInstanceName } from "@/lib/types"
 import type { UIMessage } from "ai"
 import type { BotAgent } from "@/agents/bot-agent"
 import type { BrowserNav } from "@/components/computer-card"
 import type { OnApproval, OnScriptApproval } from "@/components/thread"
-import type { BotState, BotSummary, MessageMeta } from "@/lib/types"
+import type {
+  BotState,
+  BotSummary,
+  DislikeReason,
+  MessageMeta,
+  MessageQuote,
+  Reaction,
+} from "@/lib/types"
 
 interface ApprovalResponse {
   id: string
@@ -149,6 +156,7 @@ function BotHeader({
   bot?: Pick<BotSummary, "name" | "avatar" | "status">
   children?: React.ReactNode
 }) {
+  const celebrating = useNamedMoment(bot?.name)
   return (
     <header className="col-header relative justify-between">
       <SidebarToggle back />
@@ -156,15 +164,44 @@ function BotHeader({
           phone it sits beside the back button instead. */}
       {bot ? (
         <div className="flex h-9 min-w-0 flex-1 items-center gap-2 md:absolute md:left-1/2 md:max-w-[50%] md:flex-none md:-translate-x-1/2 md:rounded-full md:bg-kumo-base md:pr-4 md:pl-1.5 md:shadow-[0_0_0_1px_var(--color-kumo-line),0_1px_2px_oklch(0_0_0/0.04),0_2px_8px_oklch(0_0_0/0.04)]">
-          <BotAvatar avatar={bot.avatar} status={bot.status} size={30} />
-          <h1 className="truncate text-[15px] font-medium text-kumo-default">
-            {bot.name}
-          </h1>
+          <BotAvatar
+            avatar={bot.avatar}
+            status={bot.status}
+            state={celebrating ? "happy" : undefined}
+            size={30}
+          />
+          {/* Overflow hidden so a new name slides up into place. */}
+          <span className="min-w-0 overflow-hidden">
+            <h1
+              key={bot.name}
+              className={`truncate text-[15px] font-medium text-kumo-default ${celebrating ? "name-swap" : ""}`}
+            >
+              {bot.name}
+            </h1>
+          </span>
         </div>
       ) : null}
       {children}
     </header>
   )
+}
+
+/**
+ * True for a few seconds after a new bot names itself (set_name), while
+ * this page is open: its head hops and the name slides in.
+ */
+function useNamedMoment(name: string | undefined) {
+  const previous = useRef(name)
+  const [celebrating, setCelebrating] = useState(false)
+  useEffect(() => {
+    const was = previous.current
+    previous.current = name
+    if (was !== NEW_BOT_NAME || !name || name === NEW_BOT_NAME) return
+    setCelebrating(true)
+    const timer = setTimeout(() => setCelebrating(false), 2400)
+    return () => clearTimeout(timer)
+  }, [name])
+  return celebrating
 }
 
 function PanelLink({
@@ -485,10 +522,23 @@ function LiveBot({
     [agent]
   )
 
+  // Reply in a message's menu quotes it above the composer; the next
+  // message the user types carries it.
+  const [replyTo, setReplyTo] = useState<MessageQuote | null>(null)
   const send = useCallback(
     (text: string, meta?: Omit<MessageMeta, "at">) =>
       void chat.sendMessage({ text, metadata: { ...meta, at: Date.now() } }),
     [chat]
+  )
+  const onReact = useCallback(
+    (messageId: string, emoji: Reaction | null) =>
+      void agent.stub.react(messageId, emoji),
+    [agent]
+  )
+  const onReason = useCallback(
+    (messageId: string, reason: DislikeReason) =>
+      void agent.stub.reactionReason(messageId, reason),
+    [agent]
   )
 
   return (
@@ -512,6 +562,10 @@ function LiveBot({
         onApproval={onApproval}
         onProvideSecret={onProvideSecret}
         onAnswerChoice={onAnswerChoice}
+        reactions={state.reactions}
+        onReact={onReact}
+        onReason={onReason}
+        onReply={setReplyTo}
         scriptApprovals={state.scriptApprovals}
         onScriptApproval={onScriptApproval}
         unreadFrom={unreadFrom}
@@ -545,10 +599,15 @@ function LiveBot({
       <Composer
         botName={state.name}
         busy={busy}
-        onSend={(text) => send(text)}
+        onSend={(text) => {
+          send(text, replyTo ? { replyTo } : undefined)
+          setReplyTo(null)
+        }}
         onStop={() => void chat.stop()}
         onAttach={onAttach}
         bots={mentionable}
+        replyTo={replyTo}
+        onCancelReply={() => setReplyTo(null)}
       />
     </BotLayout>
   )

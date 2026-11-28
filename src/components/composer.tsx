@@ -12,13 +12,14 @@ import {
   ImageIcon,
   PaperclipIcon,
   PlusIcon,
+  ReplyIcon,
   StopIcon,
   WarningIcon,
   XIcon,
 } from "@/components/icons"
 import { BotAvatar } from "@/components/bot-avatar"
 import { linkMentions, mentionQuery } from "@/lib/bot-links"
-import type { BotSummary } from "@/lib/types"
+import type { BotSummary, MessageQuote } from "@/lib/types"
 
 const TEACH_PROMPT = "I want to show you how to "
 /** Tallest the message field grows before it scrolls. */
@@ -39,6 +40,9 @@ interface ComposerProps {
   onAttach?: (file: File) => Promise<string>
   /** Other bots, for @mentions. Absent: no picker. */
   bots?: MentionBot[]
+  /** The bot message this reply answers, quoted above the field. */
+  replyTo?: MessageQuote | null
+  onCancelReply?: () => void
 }
 
 interface Attachment {
@@ -215,6 +219,8 @@ export function Composer({
   onStop,
   onAttach,
   bots,
+  replyTo,
+  onCancelReply,
 }: ComposerProps) {
   const [text, setText] = useState("")
   const [caret, setCaret] = useState(0)
@@ -407,8 +413,30 @@ export function Composer({
     textarea.current?.focus()
   }
 
+  // Reply in a message's menu: straight to typing.
+  useEffect(() => {
+    if (replyTo) textarea.current?.focus()
+  }, [replyTo])
+
   return (
     <div className="relative mx-auto w-full max-w-[820px] px-4 pb-[max(1rem,var(--safe-bottom))] md:px-6">
+      {replyTo ? (
+        <div className="msg-enter flex items-center gap-2 px-3 pb-2 text-[13px] text-kumo-subtle">
+          <ReplyIcon size={14} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">
+            Replying to{" "}
+            <span className="text-kumo-default">{replyTo.excerpt}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Cancel reply"
+            onClick={onCancelReply}
+            className="icon-btn size-7"
+          >
+            <XIcon size={14} />
+          </button>
+        </div>
+      ) : null}
       {picking ? (
         <ul
           id="composer-mentions"

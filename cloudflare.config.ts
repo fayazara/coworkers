@@ -31,8 +31,12 @@ const WORKER_NAME = deploy.name ?? "coworkers"
  * Each bot's Linux computer (the `linux` exec backend): a container its
  * BotAgent starts on first use and that stops after a while idle. The
  * Durable Object picks the image and size itself (see bot-agent.ts).
- * `cf dev` and `cf deploy` build the image, so both need Docker running.
+ * `cf dev` and `cf deploy` build the image, so both need Docker running:
+ * with Docker stopped, every bot fails to load in dev. COWORKERS_CONTAINER=off
+ * leaves the container out (bots keep the Worker shell), e.g.
+ * `COWORKERS_CONTAINER=off pnpm dev`.
  */
+const WITH_CONTAINER = process.env.COWORKERS_CONTAINER !== "off"
 const computer = defineContainer({
   name: `${WORKER_NAME}-computer`,
   schedulingPolicy: "durable-object",
@@ -47,7 +51,7 @@ const computer = defineContainer({
  * (`/agents/*`), and the Durable Objects behind them. See `src/server.ts`.
  */
 export default defineConfig({
-  containers: [computer],
+  containers: WITH_CONTAINER ? [computer] : [],
   worker: {
     name: WORKER_NAME,
     compatibilityDate: "2026-09-01",
@@ -76,7 +80,7 @@ export default defineConfig({
       // deploys) bots keep the Dynamic Worker shell only.
       BotAgent: exports.durableObject({
         storage: "sqlite",
-        container: computer,
+        ...(WITH_CONTAINER ? { container: computer } : {}),
       }),
       // One per app a bot built: live updates to everyone who has it open.
       AppLive: exports.durableObject({ storage: "sqlite" }),

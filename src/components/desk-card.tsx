@@ -40,6 +40,7 @@ const ORIGIN_ICONS: Record<DeskOrigin, React.ComponentType<IconProps>> = {
   chat: MessageIcon,
   settings: GearSixIcon,
   agent: PlugsConnectedIcon,
+  "first-look": EyeIcon,
 }
 
 /** "just now", "12m", "3h", "Yesterday", "3 Oct". */
@@ -179,7 +180,9 @@ function DeskSurface({ card, busy }: { card: DeskCard; busy: boolean }) {
     }
   }, [desk, card.id, version])
   if (!surface) {
-    return <div className="mt-3 h-20 animate-pulse rounded-2xl bg-(--fill-hover)" />
+    return (
+      <div className="mt-3 h-20 animate-pulse rounded-2xl bg-(--fill-hover)" />
+    )
   }
   return (
     <div className="mt-3">

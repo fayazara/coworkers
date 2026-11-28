@@ -9,6 +9,7 @@ import {
   ArrowRight01Icon as ChevronRight,
   ArrowRight02Icon as ArrowRight,
   ArrowUp02Icon as ArrowUp,
+  ArrowTurnBackwardIcon as ArrowTurnBackward,
   Attachment01Icon as Attachment,
   BookOpen01Icon as BookOpen,
   BotIcon as Bot,
@@ -113,6 +114,7 @@ export const CheckIcon = icon(Tick, "CheckIcon")
 export const CheckCircleIcon = icon(CheckCircle, "CheckCircleIcon")
 export const ClockIcon = icon(Clock, "ClockIcon")
 export const CopyIcon = icon(Copy, "CopyIcon")
+export const ReplyIcon = icon(ArrowTurnBackward, "ReplyIcon")
 export const DownloadIcon = icon(Download, "DownloadIcon")
 export const FileEditIcon = icon(FileEdit, "FileEditIcon")
 export const FileIcon = icon(File, "FileIcon")

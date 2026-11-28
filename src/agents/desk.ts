@@ -101,6 +101,7 @@ export function laneFor(origin: DeskOrigin): DeskLane | null {
     case "routine":
     case "script":
     case "chat":
+    case "first-look":
     case "settings":
       return "done"
     // The pipeline's own run view reports these, and an outside agent
@@ -138,6 +139,8 @@ export function whyOf(origin: DeskOrigin, name: string) {
       return name
     case "agent":
       return `From ${name}`
+    case "first-look":
+      return "Its first look around your apps"
   }
 }
 

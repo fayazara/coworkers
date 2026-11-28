@@ -15,6 +15,8 @@ import { Button } from "@cloudflare/kumo/components/button"
 import { Loader } from "@cloudflare/kumo/components/loader"
 import {
   AppWindowIcon,
+  ArrowRightIcon,
+  ReplyIcon,
   CheckIcon,
   ClockIcon,
   CrawlIcon,
@@ -41,6 +43,10 @@ import { ShopCheckoutCard } from "@/components/shop-checkout"
 import { ShopResults } from "@/components/shop-results"
 import { WorkGroup } from "@/components/work-group"
 import { RoutineSummary } from "@/components/routine-summary"
+import { StarterCard } from "@/components/starter-card"
+import { DraftCard } from "@/components/draft-card"
+import { BotBubble, MessageMenuContext } from "@/components/message-menu"
+import { showsStarter } from "@/lib/starter"
 import {
   describeCall,
   isQuietReply,
@@ -52,7 +58,12 @@ import {
   toTurn,
 } from "@/lib/message-parts"
 import { useFollowBottom } from "@/lib/follow-bottom"
-import { approvalLabels, isEmptyPreview, previewOf } from "@/lib/call-preview"
+import {
+  approvalLabels,
+  draftOf,
+  isEmptyPreview,
+  previewOf,
+} from "@/lib/call-preview"
 import { botIdFromLink, splitMentions } from "@/lib/bot-links"
 import { choiceKey, choiceOptions, sameEndpoint } from "@/lib/choices"
 import { connectionStatus } from "@/lib/connection-status"
@@ -60,7 +71,7 @@ import { BotContext } from "@/lib/bot-context"
 import { draftSurface, latestSurfaces } from "@/lib/surface/thread"
 import type { ThreadSurface } from "@/lib/surface/thread"
 import type { SurfaceToolOutput } from "@/lib/surface/types"
-import { useHub } from "@/lib/hub-context"
+import { useHub, useOptionalHub } from "@/lib/hub-context"
 import { NO_UPDATE } from "@/lib/types"
 import type { UIMessage } from "ai"
 import type { ReadFileData } from "@/components/capture-card"
@@ -69,8 +80,16 @@ import type {
   GetLiveView,
   NavigateBrowser,
 } from "@/components/computer-card"
-import type { Block, ToolCall } from "@/lib/message-parts"
-import type { BotState, MessageMeta, ScriptApproval } from "@/lib/types"
+import type { Block, NextStep, ToolCall } from "@/lib/message-parts"
+import type {
+  BotState,
+  DislikeReason,
+  MessageMeta,
+  MessageQuote,
+  MessageReaction,
+  Reaction,
+  ScriptApproval,
+} from "@/lib/types"
 
 export type OnApproval = (
   approvalId: string,
@@ -115,6 +134,12 @@ interface ThreadProps {
    * came back. Absent when there are none.
    */
   onLoadEarlier?: () => Promise<number>
+  /** The user's reactions, and how to change them. Absent: no message menu. */
+  reactions?: Record<string, MessageReaction>
+  onReact?: (messageId: string, emoji: Reaction | null) => void
+  onReason?: (messageId: string, reason: DislikeReason) => void
+  /** Reply in a message's menu: quote it in the composer. */
+  onReply?: (quote: MessageQuote) => void
 }
 
 export type OnScriptApproval = (
@@ -848,10 +873,15 @@ function AssistantMessage({
   surfaces,
   onSurfaceEvent,
   busy,
+  latest,
+  messageId,
 }: {
+  messageId: string
   blocks: Block[]
   /** This reply is still being written. */
   live: boolean
+  /** The newest message in the chat: its next-step buttons show. */
+  latest: boolean
   /** Sends a surface's say button as the user's next message. */
   onPick?: (text: string) => void
   /** The newest copy of every surface in the thread. */
@@ -872,6 +902,7 @@ function AssistantMessage({
   onAnswerChoice?: OnAnswerChoice
 }) {
   const { work, shown, replyKey } = toTurn(blocks)
+  const lastTextKey = shown.findLast((b) => b.kind === "text")?.key
   // While the bot works, the status line trails the turn and steps aside
   // whenever it is writing. Once the reply is in, the steps sit above it.
   const writing = live && replyKey !== undefined
@@ -904,12 +935,15 @@ function AssistantMessage({
     switch (block.kind) {
       case "text":
         return (
-          <div
+          <BotBubble
             key={block.key}
+            messageId={messageId}
+            text={block.text}
+            showReaction={block.key === lastTextKey}
             className="w-fit max-w-[85%] rounded-[22px] bg-kumo-tint px-[18px] py-3 text-kumo-default has-[table]:w-full has-[table]:max-w-full"
           >
             <Prose text={block.text} />
-          </div>
+          </BotBubble>
         )
       case "routine":
         return (
@@ -946,6 +980,16 @@ function AssistantMessage({
           />
         )
       case "approval":
+        // An email or message the user can edit before it goes out.
+        if (draftOf(block.call.name, block.call.input)) {
+          return (
+            <DraftCard
+              key={block.key}
+              call={block.call}
+              onApproval={onApproval}
+            />
+          )
+        }
         return (
           <ApprovalCard
             key={block.key}
@@ -991,6 +1035,11 @@ function AssistantMessage({
             readFile={readFile}
           />
         )
+      case "next-steps":
+        // Only the newest reply's, and only while they can still be sent.
+        return latest && onPick ? (
+          <NextSteps key={block.key} steps={block.steps} onPick={onPick} />
+        ) : null
       case "skill":
         return (
           <SkillCard
@@ -1002,6 +1051,31 @@ function AssistantMessage({
         )
     }
   }
+}
+
+/** Follow-ups the bot offered under its reply. A tap sends the prompt. */
+function NextSteps({
+  steps,
+  onPick,
+}: {
+  steps: NextStep[]
+  onPick: (text: string) => void
+}) {
+  return (
+    <div className="flex flex-wrap gap-2">
+      {steps.map((step) => (
+        <button
+          key={step.label}
+          type="button"
+          onClick={() => onPick(step.prompt)}
+          className="pressable inline-flex items-center gap-1.5 rounded-full border border-kumo-line bg-kumo-base px-3.5 py-2 text-[14px] text-kumo-default hover:bg-(--fill-hover) focus-visible:ring-2 focus-visible:ring-kumo-focus focus-visible:outline-none"
+        >
+          <ArrowRightIcon size={14} className="text-kumo-subtle" />
+          {step.label}
+        </button>
+      ))}
+    </div>
+  )
 }
 
 function UserMessage({ message }: { message: UIMessage }) {
@@ -1119,7 +1193,8 @@ function UserMessage({ message }: { message: UIMessage }) {
   if (origin?.kind === "settings") {
     return <SystemEvent>{origin.name}</SystemEvent>
   }
-  return (
+  const quote = (message.metadata as MessageMeta | undefined)?.replyTo
+  const bubble = (
     <div className="ml-auto w-fit max-w-[75%] rounded-[22px] bg-kumo-contrast px-[18px] py-3 text-[15px] leading-[1.65] text-pretty whitespace-pre-wrap text-kumo-inverse">
       {splitMentions(text).map((segment, i) =>
         segment.kind === "bot" ? (
@@ -1130,6 +1205,31 @@ function UserMessage({ message }: { message: UIMessage }) {
       )}
     </div>
   )
+  if (!quote) return bubble
+  return (
+    <div className="ml-auto flex max-w-[75%] flex-col items-end gap-1">
+      <button
+        type="button"
+        onClick={() => revealMessage(quote.messageId)}
+        className="flex max-w-full items-center gap-1.5 px-2 text-[13px] text-kumo-subtle hover:text-kumo-default"
+      >
+        <ReplyIcon size={13} className="shrink-0" />
+        <span className="truncate">{quote.excerpt}</span>
+      </button>
+      {bubble}
+    </div>
+  )
+}
+
+/** Scroll to a message and glow it once, like a link into the chat. */
+function revealMessage(messageId: string) {
+  const el = document.querySelector<HTMLElement>(
+    `[data-message-id="${CSS.escape(messageId)}"]`
+  )
+  if (!el) return
+  el.scrollIntoView({ block: "center", behavior: "smooth" })
+  el.dataset.flash = ""
+  setTimeout(() => delete el.dataset.flash, 1600)
 }
 
 interface Row {
@@ -1195,6 +1295,10 @@ export function Thread({
   onScriptApproval,
   unreadFrom,
   onLoadEarlier,
+  reactions,
+  onReact,
+  onReason,
+  onReply,
 }: ThreadProps) {
   // A link to one task's message (from a pipeline run) opens the thread there.
   const hash = useLocation({ select: (l) => l.hash })
@@ -1217,6 +1321,14 @@ export function Thread({
   const botContext = useContext(BotContext)
   const pick = botContext?.send
   const agent = botContext?.agent
+  const connections = useOptionalHub()?.state.connections ?? []
+  const menu = useMemo(
+    () =>
+      onReact && onReason && onReply
+        ? { reactions: reactions ?? {}, onReact, onReason, onReply }
+        : null,
+    [reactions, onReact, onReason, onReply]
+  )
   const surfaces = useMemo(() => latestSurfaces(messages), [messages])
   const onSurfaceEvent = useMemo<OnSurfaceEvent | undefined>(
     () =>
@@ -1338,108 +1450,116 @@ export function Thread({
   }
 
   return (
-    <div
-      ref={scroller}
-      onScroll={onScroll}
-      className="min-h-0 flex-1 overflow-y-auto"
-    >
+    <MessageMenuContext.Provider value={menu}>
       <div
-        ref={content}
-        className="mx-auto flex max-w-[820px] flex-col gap-5 px-4 pt-2 pb-8 md:px-6"
+        ref={scroller}
+        onScroll={onScroll}
+        className="min-h-0 flex-1 overflow-y-auto"
       >
-        {onLoadEarlier ? (
-          <div className="flex justify-center pt-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              className="rounded-full text-kumo-subtle"
-              loading={loadingEarlier}
-              onClick={() => void showEarlier()}
-            >
-              Show earlier
-            </Button>
-          </div>
-        ) : null}
-        {rendered.map(({ message, blocks, at, durationMs }, index) => (
-          <Fragment key={message.id}>
-            {message.id === unreadFrom ? (
-              <div
-                className="flex items-center gap-3 text-xs font-medium text-kumo-danger"
-                role="separator"
-                aria-label="New messages"
+        <div
+          ref={content}
+          className="mx-auto flex max-w-[820px] flex-col gap-5 px-4 pt-2 pb-8 md:px-6"
+        >
+          {onLoadEarlier ? (
+            <div className="flex justify-center pt-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                className="rounded-full text-kumo-subtle"
+                loading={loadingEarlier}
+                onClick={() => void showEarlier()}
               >
-                <span className="h-px flex-1 bg-kumo-danger/30" />
-                New
-                <span className="h-px flex-1 bg-kumo-danger/30" />
-              </div>
-            ) : null}
-            <div
-              // Pipeline runs link here: /bots/<id>#task-<taskId>.
-              id={taskAnchor(message)}
-              className={`flex scroll-mt-6 flex-col gap-3 ${isNew(message.id) ? "msg-enter" : ""}`}
-              data-from={message.role === "user" ? "user" : "bot"}
-            >
-              {/* Time zone and locale are the viewer's, so only after hydration. */}
-              {hydrated &&
-              at &&
-              startsNewMoment(at, rendered[index - 1]?.at) ? (
-                <TimeDivider at={at} />
-              ) : null}
-              {message.role === "user" ? (
-                <UserMessage message={message} />
-              ) : (
-                <AssistantMessage
-                  blocks={blocks}
-                  live={replying && index === rendered.length - 1}
-                  onPick={busy ? undefined : pick}
-                  surfaces={surfaces}
-                  onSurfaceEvent={onSurfaceEvent}
-                  busy={busy}
-                  startedAt={at}
-                  durationMs={durationMs}
-                  botId={botId}
-                  latestComputerKey={latestComputerKey}
-                  getLiveView={getLiveView}
-                  getBrowserFrame={getBrowserFrame}
-                  navigateBrowser={navigateBrowser}
-                  readFile={readFile}
-                  onApproval={onApproval}
-                  onProvideSecret={onProvideSecret}
-                  onAnswerChoice={onAnswerChoice}
-                />
-              )}
+                Show earlier
+              </Button>
             </div>
-          </Fragment>
-        ))}
-        {scriptApprovals?.map((approval) => (
-          <div
-            key={approval.callId}
-            className="flex flex-col gap-3"
-            data-from="bot"
-          >
-            <ScriptApprovalCard
-              approval={approval}
-              onScriptApproval={onScriptApproval}
-            />
-          </div>
-        ))}
-        {busy && !showsProgress && !waitingOnUser ? (
-          <div
-            className="msg-enter flex items-center gap-2.5 pl-1"
-            data-from="bot"
-            role="status"
-            aria-live="polite"
-          >
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-(--fill-hover) text-kumo-default">
-              <Loader size="sm" />
-            </span>
-            <ShimmerText
-              text={bot.status === "working" ? "Working" : "Thinking"}
-              className="text-[15px]"
-            />
-          </div>
-        ) : null}
+          ) : null}
+          {rendered.map(({ message, blocks, at, durationMs }, index) => (
+            <Fragment key={message.id}>
+              {message.id === unreadFrom ? (
+                <div
+                  className="flex items-center gap-3 text-xs font-medium text-kumo-danger"
+                  role="separator"
+                  aria-label="New messages"
+                >
+                  <span className="h-px flex-1 bg-kumo-danger/30" />
+                  New
+                  <span className="h-px flex-1 bg-kumo-danger/30" />
+                </div>
+              ) : null}
+              <div
+                // Pipeline runs link here: /bots/<id>#task-<taskId>.
+                id={taskAnchor(message)}
+                className={`flex scroll-mt-6 flex-col gap-3 ${isNew(message.id) ? "msg-enter" : ""}`}
+                data-from={message.role === "user" ? "user" : "bot"}
+                data-message-id={message.id}
+              >
+                {/* Time zone and locale are the viewer's, so only after hydration. */}
+                {hydrated &&
+                at &&
+                startsNewMoment(at, rendered[index - 1]?.at) ? (
+                  <TimeDivider at={at} />
+                ) : null}
+                {message.role === "user" ? (
+                  <UserMessage message={message} />
+                ) : (
+                  <AssistantMessage
+                    messageId={message.id}
+                    blocks={blocks}
+                    live={replying && index === rendered.length - 1}
+                    latest={index === rendered.length - 1}
+                    onPick={busy ? undefined : pick}
+                    surfaces={surfaces}
+                    onSurfaceEvent={onSurfaceEvent}
+                    busy={busy}
+                    startedAt={at}
+                    durationMs={durationMs}
+                    botId={botId}
+                    latestComputerKey={latestComputerKey}
+                    getLiveView={getLiveView}
+                    getBrowserFrame={getBrowserFrame}
+                    navigateBrowser={navigateBrowser}
+                    readFile={readFile}
+                    onApproval={onApproval}
+                    onProvideSecret={onProvideSecret}
+                    onAnswerChoice={onAnswerChoice}
+                  />
+                )}
+              </div>
+            </Fragment>
+          ))}
+          {hydrated && pick && !busy && showsStarter(messages, bot.name) ? (
+            <StarterCard connections={connections} onSend={pick} />
+          ) : null}
+          {scriptApprovals?.map((approval) => (
+            <div
+              key={approval.callId}
+              className="flex flex-col gap-3"
+              data-from="bot"
+            >
+              <ScriptApprovalCard
+                approval={approval}
+                onScriptApproval={onScriptApproval}
+              />
+            </div>
+          ))}
+          {busy && !showsProgress && !waitingOnUser ? (
+            <div
+              className="msg-enter flex items-center gap-2.5 pl-1"
+              data-from="bot"
+              role="status"
+              aria-live="polite"
+            >
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-(--fill-hover) text-kumo-default">
+                <Loader size="sm" />
+              </span>
+              <ShimmerText
+                text={bot.status === "working" ? "Working" : "Thinking"}
+                className="text-[15px]"
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
-    </div>
+    </MessageMenuContext.Provider>
   )
 }

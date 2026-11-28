@@ -217,3 +217,62 @@ describe("surfaces", () => {
     expect(blocks.map((b) => b.kind)).toEqual(["surface-update"])
   })
 })
+
+describe("offer_next_steps", () => {
+  const sent = {
+    type: "tool-send_email",
+    toolCallId: "s",
+    state: "output-available",
+    input: { to: "a@x.com", subject: "Hi", body: "Hello" },
+    output: { sent: true },
+  }
+  const chips = {
+    type: "tool-offer_next_steps",
+    toolCallId: "n",
+    state: "output-available",
+    input: {
+      steps: [
+        { label: "Watch for a reply", prompt: "Watch for their reply." },
+        { label: "", prompt: "dropped: no label" },
+      ],
+    },
+    output: { offered: 2 },
+  }
+
+  it("becomes buttons, keeping only well-formed steps", () => {
+    const blocks = toBlocks(reply(chips))
+    expect(blocks).toEqual([
+      {
+        kind: "next-steps",
+        key: "m:0",
+        steps: [
+          { label: "Watch for a reply", prompt: "Watch for their reply." },
+        ],
+      },
+    ])
+  })
+
+  it("stays with the reply, after the work folds away", () => {
+    const blocks = toBlocks(reply(sent, { type: "text", text: "Sent." }, chips))
+    const turn = toTurn(blocks)
+    expect(turn.work.map((c) => c.name)).toEqual(["send_email"])
+    expect(turn.shown.map((b) => b.kind)).toEqual(["text", "next-steps"])
+    expect(turn.replyKey).toBe("m:1")
+  })
+
+  it("goes under the reply even when offered before its last words", () => {
+    const blocks = toBlocks(
+      reply(chips, { type: "text", text: "Both are below." })
+    )
+    expect(toTurn(blocks).shown.map((b) => b.kind)).toEqual([
+      "text",
+      "next-steps",
+    ])
+  })
+
+  it("shows nothing while the call is still streaming", () => {
+    expect(
+      toBlocks(reply({ ...chips, state: "input-streaming", output: undefined }))
+    ).toEqual([])
+  })
+})

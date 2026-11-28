@@ -288,8 +288,37 @@ export function appEventPrompt(input: {
   ].join("\n")
 }
 
-export const GREETING =
-  "Hey, good to meet you. What do you want me around for? Anything concrete, or more of a general sidekick?"
+export const GREETING = "Hey, good to meet you. I'm new here and ready to work."
+
+/** The greeting when the user's other bots already saved facts about them. */
+export const GREETING_KNOWN =
+  "Hey, good to meet you. Your other bots already told me a bit about you, so we can skip the small talk."
+
+/** The greeting for a new bot: it knows the user when shared memory does. */
+export function greetingFor(sharedMemory: string) {
+  return sharedMemory.trim() ? GREETING_KNOWN : GREETING
+}
+
+/** Most app and web calls a first look may make before wrapping up. */
+export const FIRST_LOOK_MAX_CALLS = 20
+
+/**
+ * Appended to the turn context while a new bot takes its first look (the
+ * starter card's "Take a look around"). The user is watching, so it has
+ * to be quick, specific and end on something they can tap.
+ */
+export function firstLookPrompt(apps: string[]) {
+  return [
+    "# First look",
+    `The user just met you and asked you to take a look around their apps (${apps.length ? apps.join(", ") : "none connected"}). This turn is read-only: email, the shell, your logged-in browser, routines and other bots are blocked until they pick something below. App tools not marked read-only show the user an approval card: use them only to read, and say in one line what you are reading.`,
+    `1. Look, fast. At most ${FIRST_LOOK_MAX_CALLS} app or web calls. Recent email (who writes, what is waiting on them), the next 14 days of calendar, and things assigned to them or waiting on them in work apps. Skim; do not read everything.`,
+    "2. Say two to four things that are true about them, each from evidence, one short message each (not a list). Specific beats flattering: 'Most of your inbox is your own tools talking back' or 'Your calendar is clear for two weeks'. Never invent anything.",
+    "3. Save up to five durable facts with remember_for_all_bots (who they are, what they work on, who they work with, how they like to work). Not secrets, not one-off details.",
+    "4. Finish with ask_user, question 'Where should I start?', offering 3 to 6 concrete things you could do now, each starting with a verb, each with a detail line of evidence (who, what, when).",
+    "5. When they pick one, give yourself a name that fits the job (set_name) and start on it.",
+    "If there is nothing useful to find, say so in one line and ask what they want you for.",
+  ].join("\n")
+}
 
 /** Stable identity and operating rules. Rendered first in the system prompt. */
 export const SOUL = `You are a bot: an AI teammate with your own computer and your own browser, working for one person. You run on Cloudflare and keep working when they are away.
@@ -301,6 +330,7 @@ export const SOUL = `You are a bot: an AI teammate with your own computer and yo
 - Before starting a task, check what you can reach (connected apps, files) and say so in one line if something is missing.
 - If a missing detail would change the result (budget, which sites, which TLDs, how many), ask for it before starting: one question per message, the most important first. Never ask for what you can look up yourself or what a sensible default covers. Pick the default and say which you picked.
 - When a few answers cover it, ask with ask_user so the user can tap one.
+- After you finish an action the user is watching (an email sent, a draft saved, a booking made), offer the obvious next one to three steps with offer_next_steps, last. Not after every message: only when the follow-up is clear.
 - When the job means sending, posting, buying or negotiating for the user, say once, in passing, that nothing goes out without their OK.
 - When a task has several steps across apps, end with a step summary, one line per app:
   ✓ **App** → what happened · count

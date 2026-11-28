@@ -1249,6 +1249,24 @@
   transform-origin: bottom left;
 }
 
+/* A bot's new name slides up into the header, with a little overshoot. */
+.name-swap {
+  transition: transform var(--duration-very-slow) var(--ease-bounce);
+
+  @starting-style {
+    transform: translateY(110%);
+  }
+}
+
+/* A reaction lands with a little bounce. */
+.reaction-pop {
+  transition: transform var(--duration-very-slow) var(--ease-bounce);
+
+  @starting-style {
+    transform: scale(0.4);
+  }
+}
+
 /* Unread dot pops in with a small overshoot. */
 .unread-dot {
   transition:
@@ -1300,6 +1318,8 @@
   .t-tabs-pill,
   .t-tab,
   .msg-enter,
+  .name-swap,
+  .reaction-pop,
   .unread-dot,
   .reveal > * {
     transition: none !important;

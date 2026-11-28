@@ -531,6 +531,8 @@ export interface BotState {
   proactive: ProactiveSettings
   skills: Skill[]
   apps: BotAppSummary[]
+  /** The user's reactions to this bot's messages, by message id. Newest 200. */
+  reactions?: Record<string, MessageReaction>
   /** This bot's own chat model. Null or absent uses the account's. */
   model?: string | null
   /** Last time the bot finished background work, for the settings panel. */
@@ -586,6 +588,11 @@ export interface MessageOrigin {
     | "settings"
     /** An outside agent the user connected over MCP, like Claude Code. */
     | "agent"
+    /**
+     * The new bot's first look at the user's apps, from the starter card.
+     * Read-only until the user picks something to do (see `firstLookActive`).
+     */
+    | "first-look"
   /** Bot, routine or pipeline name, email sender, webhook source, app name, crawled host, what a script was for, or what changed in settings. */
   name: string
   avatar?: BotAvatarKind
@@ -615,6 +622,33 @@ export interface MessageMeta {
   pick?: ShopPick
   /** On a message a surface's button sent: which button, on what. */
   surfaceAction?: SurfaceActionMeta
+  /** The user answered one of the bot's messages (Reply in its menu). */
+  replyTo?: MessageQuote
+}
+
+/** A message being answered, as the user saw it. */
+export interface MessageQuote {
+  messageId: string
+  /** Its first words, shown above the reply. */
+  excerpt: string
+}
+
+/** Reactions the user can leave on a bot's message. */
+export const REACTIONS = ["👍", "👎", "❤️", "😂", "🎉", "👀"] as const
+export type Reaction = (typeof REACTIONS)[number]
+
+/** Why a 👎: the quick answers under it. */
+export const DISLIKE_REASONS = [
+  "Wrong",
+  "Too long",
+  "Not now",
+  "Other",
+] as const
+export type DislikeReason = (typeof DISLIKE_REASONS)[number]
+
+export interface MessageReaction {
+  emoji: Reaction
+  reason?: DislikeReason
 }
 
 /** Where a task's result goes when the bot working on it finishes. */

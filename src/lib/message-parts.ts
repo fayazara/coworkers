@@ -32,6 +32,28 @@ export type Block =
   | { kind: "routine"; key: string; routine: Routine; updated: boolean }
   | { kind: "shop-results"; key: string; call: ToolCall }
   | { kind: "shop-checkout"; key: string; call: ToolCall }
+  | { kind: "next-steps"; key: string; steps: NextStep[] }
+
+/** A follow-up button under a reply (offer_next_steps). */
+export interface NextStep {
+  label: string
+  prompt: string
+}
+
+/** The steps an offer_next_steps call offered, dropping malformed ones. */
+export function nextStepsOf(input: unknown): NextStep[] {
+  const steps = (input as { steps?: unknown } | null)?.steps
+  if (!Array.isArray(steps)) return []
+  return steps.flatMap((s): NextStep[] => {
+    const { label, prompt } = (s ?? {}) as { label?: unknown; prompt?: unknown }
+    return typeof label === "string" &&
+      label.trim() &&
+      typeof prompt === "string" &&
+      prompt.trim()
+      ? [{ label: label.trim(), prompt: prompt.trim() }]
+      : []
+  })
+}
 
 /** A reply split into the steps behind it and what the user should see. */
 export interface TurnView {
@@ -53,18 +75,25 @@ export interface TurnView {
  */
 export function toTurn(blocks: Block[]): TurnView {
   // Blocks the bot shows are part of what it says, like its text.
-  const says = (b: Block) => b.kind === "text" || b.kind === "surface"
+  const says = (b: Block) =>
+    b.kind === "text" || b.kind === "surface" || b.kind === "next-steps"
   const lastTool = blocks.findLastIndex((b) => !says(b) && b.kind !== "event")
-  const reply = blocks.findIndex((b, i) => i > lastTool && says(b))
+  // The reply starts at its words; follow-up buttons are not a start.
+  const reply = blocks.findIndex(
+    (b, i) => i > lastTool && says(b) && b.kind !== "next-steps"
+  )
   const work: ToolCall[] = []
   const shown: Block[] = []
+  const nextSteps: Block[] = []
   for (const block of blocks) {
     if (block.kind === "steps") work.push(...block.calls)
+    // Follow-ups sit under the whole reply, even if offered before its end.
+    else if (block.kind === "next-steps") nextSteps.push(block)
     else shown.push(block)
   }
   return {
     work,
-    shown,
+    shown: [...shown, ...nextSteps],
     replyKey: reply === -1 ? undefined : blocks[reply].key,
   }
 }
@@ -237,6 +266,13 @@ export function toBlocks(message: UIMessage): Block[] {
         blocks.push({ kind: "connect", key, call })
       } else if (call.state !== "running") {
         blocks.push({ kind: "event", key, label: `${name} not connected` })
+      }
+      return
+    }
+    if (call.name === "offer_next_steps") {
+      const steps = nextStepsOf(call.input)
+      if (call.state === "done" && steps.length) {
+        blocks.push({ kind: "next-steps", key, steps })
       }
       return
     }

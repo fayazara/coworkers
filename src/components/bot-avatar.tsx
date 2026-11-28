@@ -9,6 +9,12 @@ interface BotAvatarProps {
   status?: BotStatus
   /** Follow the pointer and hop on click. Off for small inline avatars. */
   interactive?: boolean
+  /** A moment that beats the status, like waking up or being renamed. */
+  state?: RobotHeadState
+  /** Draw one still frame and leave the shared animation loop. */
+  paused?: boolean
+  /** Show the antenna. Only big heads have room for it. */
+  antenna?: boolean
   className?: string
 }
 
@@ -31,6 +37,9 @@ export function BotAvatar({
   size = 44,
   status = "idle",
   interactive = false,
+  state,
+  paused,
+  antenna = false,
   className,
 }: BotAvatarProps) {
   const h = hash(avatar)
@@ -46,11 +55,12 @@ export function BotAvatar({
     <RobotHead
       shape={look.shape}
       color={look.color}
-      state={STATE_FOR_STATUS[status]}
+      state={state ?? STATE_FOR_STATUS[status]}
+      paused={paused}
       size={size}
       interactive={interactive}
       floorShadow={size >= 56}
-      antenna={false}
+      antenna={antenna}
       seed={(h % 1000) / 1000}
       // Decorative: the bot's name and status are always in text beside it.
       aria-hidden="true"

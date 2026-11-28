@@ -25,6 +25,9 @@ Durable Object with its own chat, memory, routines, computer and browser.
 | First paint    | `src/lib/server-fns.ts`                                                           | Server functions that read a snapshot over DO RPC.                                                                                                                                |
 | Live state     | `src/lib/hub-context.tsx`, `src/routes/_app/bots.$botId.tsx`                      | `useAgent` / `useAgentChat`, browser only, inside `ClientOnly`.                                                                                                                   |
 | Thread UI      | `src/components/thread.tsx`, `computer-card.tsx`, `src/lib/message-parts.ts`      | Tool parts become Computer cards, step lists, approval cards and system events.                                                                                                   |
+| First minute   | `src/lib/starter.ts`, `src/components/starter-card.tsx`, `src/agents/first-look.ts` | A new bot's starter card and read-only first look (origin `first-look`, `firstLookPolicy`). Plan: `docs/onboarding-plan.md`.                                                     |
+| One-tap cards  | `src/components/draft-card.tsx`, `draftOf` / `applyDraftEdits` in `src/lib/call-preview.ts` | Outgoing messages are editable before Send: `answerDraft` stores edits, `beforeToolCall` applies them. `offer_next_steps` puts follow-up buttons under a reply.        |
+| Message menu   | `src/components/message-menu.tsx`, `src/lib/reactions.ts`                         | Reactions (in `BotState.reactions`, read by the bot on its next turn, never a turn of their own) and Reply (`MessageMeta.replyTo`).                                               |
 | Phones and PWA | `src/components/sheet.tsx`, `src/lib/viewport.ts`, `public/manifest.json`, `public/sw.js` | Below `md`, `SplitView` panels open as Base UI Drawer sheets, `/` is the bot list (`Sidebar home`) and the Desk is `/?desk=true`. The service worker caches `/assets/*` only, never pages. Install files are on the Access bypass list.                |
 
 Things that will bite you:
@@ -44,8 +47,10 @@ Things that will bite you:
   classes listed there after the Worker's migration tag.
 - **Each bot has a Linux container (`linux` exec backend).** `container/Dockerfile`
   with computerd, whose tag must match `@cloudflare/computer`. `cf dev` and
-  `cf deploy` need Docker. The backend only exists when `ctx.container` is
-  set, so installer deploys (no image push yet) keep the Worker shell only.
+  `cf deploy` need Docker: with Docker stopped, every bot fails to load in
+  dev with "internal error". `COWORKERS_CONTAINER=off pnpm dev` leaves the
+  container out. The backend only exists when `ctx.container` is set, so
+  installer deploys (no image push yet) keep the Worker shell only.
   `patches/cf@*.patch` works around cf rejecting a container on a Durable
   Object whose binding names its own Worker (`script_name`); drop it once cf
   fixes that.
