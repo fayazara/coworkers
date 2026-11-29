@@ -274,7 +274,7 @@ function Desk() {
 
   return (
     <section className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-      <PageHeader title="Desk" back />
+      <PageHeader title="Home" back />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-[640px] px-5 pt-6 pb-24 sm:px-6 sm:pt-10">
           <div className="reveal mb-10">

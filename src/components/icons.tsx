@@ -30,6 +30,7 @@ import {
   Image01Icon as Image,
   InboxCheckIcon as InboxCheck,
   InboxIcon as Inbox,
+  Home04Icon as Home,
   LockIcon as Lock,
   Pdf01Icon as Pdf,
   WebDesign01Icon as WebDesign,
@@ -46,7 +47,6 @@ import {
   Search01Icon as Search,
   SearchList02Icon as SearchList,
   Settings03Icon as Settings,
-  PanelLeft as SidebarLeft,
   StopIcon as Stop,
   TeachingIcon as Teaching,
   Tick02Icon as Tick,
@@ -127,6 +127,7 @@ export const GearSixIcon = icon(Settings, "GearSixIcon")
 export const GlobeIcon = icon(Globe, "GlobeIcon")
 export const ImageIcon = icon(Image, "ImageIcon")
 export const InboxIcon = icon(Inbox, "InboxIcon")
+export const HomeIcon = icon(Home, "HomeIcon")
 export const InboxCheckIcon = icon(InboxCheck, "InboxCheckIcon")
 export const LockIcon = icon(Lock, "LockIcon")
 export const ListBulletsIcon = icon(ListBullet, "ListBulletsIcon")
@@ -142,7 +143,40 @@ export const PlayIcon = icon(Play, "PlayIcon")
 export const PlusIcon = icon(Add, "PlusIcon")
 export const PowerIcon = icon(Power, "PowerIcon")
 export const ShoppingBagIcon = icon(ShoppingBag, "ShoppingBagIcon")
-export const SidebarSimpleIcon = icon(SidebarLeft, "SidebarSimpleIcon")
+
+/**
+ * Hugeicons' PanelLeft, drawn by hand so its inner bar can move: open, it
+ * marks the sidebar's edge; closed, it slides into the left wall and fades,
+ * on the sidebar's own timing (`.sidebar-icon` in styles.css).
+ */
+export function SidebarToggleIcon({
+  open,
+  size = "1em",
+  className = "",
+}: {
+  open: boolean
+  size?: number | string
+  className?: string
+}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="1.5"
+      aria-hidden
+      className={`hi sidebar-icon ${className}`}
+      data-open={open}
+    >
+      <path d="M13 3H11C7.22876 3 5.34315 3 4.17157 4.17157C3 5.34315 3 7.22876 3 11V13C3 16.7712 3 18.6569 4.17157 19.8284C5.34315 21 7.22876 21 11 21H13C16.7712 21 18.6569 21 19.8284 19.8284C21 18.6569 21 16.7712 21 13V11C21 7.22876 21 5.34315 19.8284 4.17157C18.6569 3 16.7712 3 13 3Z" />
+      <path className="sidebar-icon-bar" d="M8.5 7.5V16.5" />
+    </svg>
+  )
+}
 export const StarIcon = icon(Star, "StarIcon")
 export const StopIcon = icon(Stop, "StopIcon")
 export const TerminalIcon = icon(Terminal, "TerminalIcon")

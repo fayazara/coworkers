@@ -15,7 +15,7 @@ import {
   BellSlashIcon,
   BotIcon,
   GearSixIcon,
-  InboxIcon,
+  HomeIcon,
   MagnifyingGlassIcon,
   PipelineIcon,
   PlusIcon,
@@ -214,7 +214,7 @@ function DeskRow() {
       className={`${ROW} ${active ? "bg-(--fill-active)" : "hover:bg-(--fill-hover)"}`}
     >
       <span className="relative flex size-12 shrink-0 items-center justify-center rounded-2xl bg-(--fill-hover) text-kumo-default">
-        <InboxIcon size={22} />
+        <HomeIcon size={22} />
         {needs ? (
           <span
             className="unread-dot absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-kumo-warning px-1.5 text-[11px] font-semibold text-white tabular-nums ring-2 ring-kumo-canvas"
@@ -231,7 +231,7 @@ function DeskRow() {
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[15px] font-medium text-kumo-default">
-          Desk
+          Home
         </span>
         <span
           className={`block truncate text-sm ${

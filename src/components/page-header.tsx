@@ -1,5 +1,5 @@
 import { Tooltip } from "@cloudflare/kumo/components/tooltip"
-import { CaretRightIcon, SidebarSimpleIcon } from "@/components/icons"
+import { CaretRightIcon, SidebarToggleIcon } from "@/components/icons"
 import { useNavigate } from "@tanstack/react-router"
 import { useLayout } from "@/lib/layout-context"
 import { useIsPhone } from "@/lib/use-is-phone"
@@ -32,7 +32,8 @@ export function SidebarToggle({ back = false }: { back?: boolean }) {
           {back ? (
             <CaretRightIcon size={20} className="rotate-180 md:hidden" />
           ) : null}
-          <SidebarSimpleIcon
+          <SidebarToggleIcon
+            open={sidebarOpen}
             size={20}
             className={back ? "max-md:hidden" : undefined}
           />

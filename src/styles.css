@@ -623,6 +623,26 @@
 }
 
 /*
+ * The sidebar button's inner bar follows the sidebar: closing slides it into
+ * the left wall and fades it, on the panel's close timing; opening brings it
+ * back on the open timing.
+ */
+.sidebar-icon-bar {
+  transition:
+    transform var(--panel-close-dur) var(--panel-ease),
+    opacity var(--panel-close-dur) var(--panel-ease);
+}
+
+.sidebar-icon[data-open="false"] .sidebar-icon-bar {
+  transform: translateX(-4px);
+  opacity: 0;
+}
+
+.sidebar-icon[data-open="true"] .sidebar-icon-bar {
+  transition-duration: var(--panel-open-dur);
+}
+
+/*
  * On a phone the main panel takes the whole group and the side panel opens
  * as a sheet. This is CSS so it also holds for the server's first paint,
  * before anything can measure the screen.
@@ -1309,6 +1329,7 @@
 @media (prefers-reduced-motion: reduce) {
   .split-view > [data-panel],
   .split-content,
+  .sidebar-icon-bar,
   .sidebar-track,
   .sidebar-view,
   .resize-grip,
