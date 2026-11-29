@@ -56,6 +56,7 @@ import type {
 } from "@/control/operation"
 import type { BotAgent } from "./bot-agent"
 import { demoSeed } from "./demo-seed"
+import { DEMO_USER_ID } from "@/lib/auth"
 import {
   SkillSourceError,
   fetchSkillBundle,
@@ -154,6 +155,20 @@ const SPEND_KEEP_DAYS = 62
  * `@callable()` methods are invoked by the browser over the agent
  * WebSocket. Plain public methods are Durable Object RPC, called by bots.
  */
+/**
+ * Your own profile's demo lives in demo-seed-devrel.ts, which is gitignored
+ * (it holds personal details). A glob, so a clone without it still builds.
+ */
+const ownSeedModules = import.meta.glob<{
+  devrelSeed: (now: number) => ReturnType<typeof demoSeed>
+}>("./demo-seed-devrel.ts")
+
+async function ownSeed(now: number) {
+  const load = ownSeedModules["./demo-seed-devrel.ts"]
+  if (!load) throw new Error("No local demo for your own profile.")
+  return (await load()).devrelSeed(now)
+}
+
 export class UserHub extends Agent<Env, HubState> implements HubPort {
   initialState: HubState = {
     bots: [],
@@ -1383,17 +1398,19 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
   }
 
   /**
-   * Durable Object RPC from /api/demo-profile: replace the local "jane"
-   * profile's bots, chats and Desk with fresh demo data.
+   * Durable Object RPC from /api/demo-profile: replace a local profile's
+   * bots, chats and Desk with fresh demo data. "jane" gets the VP demo, your
+   * own local profile ("demo") the developer advocate one.
    */
   async seedDemo() {
-    if (this.userId !== "jane") {
-      throw new Error("Demo data only goes in the local demo profile.")
+    if (this.userId !== "jane" && this.userId !== DEMO_USER_ID) {
+      throw new Error("Demo data only goes in a local profile.")
     }
     for (const bot of [...this.state.bots]) await this.removeBot(bot.id)
+    for (const p of [...this.pipelines]) await this.deletePipeline(p.id)
     this.sql`DELETE FROM desk_cards`
     const now = Date.now()
-    const seed = demoSeed(now)
+    const seed = this.userId === "jane" ? demoSeed(now) : await ownSeed(now)
     for (const bot of seed.bots) {
       await (await this.bot(bot.id)).seedDemo(bot)
     }
@@ -1420,6 +1437,27 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
     // Cards from the last 50 minutes count as new.
     this.setState({ ...this.state, bots, deskSeenAt: now - 50 * 60_000 })
     for (const { botId, card } of seed.cards) this.insertCard(botId, card)
+    // Pipelines go in unscheduled; a waiting run posts its real approval
+    // card, so answering it runs the rest for real.
+    const pipelines = seed.pipelines ?? []
+    this.setState({
+      ...this.state,
+      pipelines: pipelines.map((p) => p.pipeline),
+    })
+    for (const { runs } of pipelines) {
+      for (const run of runs) {
+        run.steps.forEach((step, i) => {
+          if (step.output === undefined) return
+          this.sql`INSERT OR REPLACE INTO pipeline_outputs (run_id, step, output)
+            VALUES (${run.id}, ${i}, ${step.output})`
+          step.output = clip(step.output, MAX_STEP_OUTPUT_IN_STATE)
+        })
+        this.saveRun(run)
+        const waiting = run.steps.findIndex((s) => s.status === "waiting")
+        if (waiting !== -1) this.postPipelineCard(run, waiting)
+      }
+    }
+    this.publishRuns()
     this.refreshDesk()
     await this.setSharedMemory(seed.sharedMemory)
   }

@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router"
 import { env } from "cloudflare:workers"
 import { getAgentByName } from "agents"
 import { z } from "zod"
-import { DEMO_PROFILE_COOKIE, accessConfigured } from "@/lib/auth"
+import { DEMO_PROFILE_COOKIE, DEMO_USER_ID, accessConfigured } from "@/lib/auth"
 import type { UserHub } from "@/agents/user-hub"
 
 const querySchema = z.object({
@@ -13,7 +13,8 @@ const querySchema = z.object({
 /**
  * Local demos only (no Access): `/api/demo-profile?as=jane&seed=1` fills
  * Jane's profile with fresh demo data and switches this browser to it;
- * `?as=you` switches back to your own.
+ * `?as=you` switches back to your own, and `?as=you&seed=1` replaces your
+ * own local bots with the developer advocate demo.
  */
 export const Route = createFileRoute("/api/demo-profile")({
   server: {
@@ -31,10 +32,10 @@ export const Route = createFileRoute("/api/demo-profile")({
           )
         }
         const { as, seed } = parsed.data
-        if (as === "jane" && seed) {
+        if (seed) {
           const hub = await getAgentByName(
             env.UserHub as unknown as DurableObjectNamespace<UserHub>,
-            "jane"
+            as === "jane" ? "jane" : DEMO_USER_ID
           )
           await hub.seedDemo()
         }

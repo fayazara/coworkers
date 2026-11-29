@@ -5,6 +5,9 @@ import type {
   DeskCardInput,
   MessageMeta,
   MessageOrigin,
+  Pipeline,
+  PipelineRun,
+  Routine,
 } from "@/lib/types"
 
 /**
@@ -23,12 +26,18 @@ export interface DemoBotSeed {
   unread: boolean
   messages: UIMessage[]
   openItems: { title: string; note: string; at: number; checkAfter?: number }[]
+  /** Shown in settings but not scheduled: seeded bots have no connections. */
+  routines?: Routine[]
+  /** IANA zone for its schedules. Defaults to Pacific. */
+  timezone?: string
 }
 
 export interface DemoSeed {
   bots: DemoBotSeed[]
   cards: { botId: string; card: DeskCardInput }[]
   sharedMemory: string
+  /** Not scheduled. Runs keep their full step outputs. */
+  pipelines?: { pipeline: Pipeline; runs: PipelineRun[] }[]
 }
 
 const MIN = 60_000

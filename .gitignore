@@ -31,3 +31,6 @@ src/routes/demo.tsx
 
 # Product video (Remotion project, local only)
 video/
+
+# Demo seed with personal details (local only)
+src/agents/demo-seed-devrel.ts

@@ -1208,11 +1208,12 @@ export class BotAgent extends Think<Env, BotState> {
       role: seed.role,
       status: "idle",
       lastCheckIn: Date.now() - 9 * 60_000,
+      routines: seed.routines ?? [],
     })
     // Seeded bots have no real connections: no check-ins mid-demo.
     await this.updateProactive({
       enabled: false,
-      timezone: "America/Los_Angeles",
+      timezone: seed.timezone ?? "America/Los_Angeles",
     })
     await this.addMessages(seed.messages)
     for (const item of seed.openItems) {
