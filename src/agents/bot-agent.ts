@@ -83,6 +83,7 @@ import type {
   Reaction,
   ActionClass,
   AppCatalog,
+  AppEvent,
   AppLink,
   ActivityEntry,
   AppAccess,
@@ -159,6 +160,7 @@ import {
   scriptPrompt,
   turnContext,
   webhookPrompt,
+  appEventsPrompt,
   withSentTimes,
 } from "./prompt"
 import type { ReportedEntry, ScriptOutcome } from "./prompt"
@@ -1697,6 +1699,92 @@ export class BotAgent extends Think<Env, BotState> {
     }
   }
 
+  /** Watching apps that offer MCP Events; the hub polls and wakes the bot. */
+  private appEventTools(catalog: AppCatalog): ToolSet {
+    const apps = catalog.apps.filter((a) => a.events && a.status === "ready")
+    if (apps.length === 0) return {}
+    const names = apps.map((a) => a.name).join(", ")
+    const find = (name: string) =>
+      apps.find((a) => a.id === name) ??
+      apps.find((a) => a.name.toLowerCase() === name.trim().toLowerCase())
+    return {
+      app_events_watch: tool({
+        description: `Wait for something to happen in an app (${names}) instead of checking back: a payment going through, an order shipping. You get a background turn when matching events arrive, even after this conversation has moved on. Call without event to list the events the app sends and their arguments. Watch right after you start something that finishes later, filtered to it (e.g. its link or order id).`,
+        inputSchema: z.object({
+          app: z.string().describe(`One of: ${names}`),
+          event: z
+            .string()
+            .optional()
+            .describe("Event name from the list; omit to see the list"),
+          arguments: z
+            .record(z.string(), z.unknown())
+            .optional()
+            .describe("Filters the event takes, e.g. the id you are waiting on"),
+          note: z
+            .string()
+            .optional()
+            .describe("Why you are watching and what to do when it fires; you will see it then"),
+          hours: z
+            .number()
+            .optional()
+            .describe("How long to watch. Default 24, at most 168"),
+        }),
+        execute: async ({ app, event, arguments: args, note, hours }) => {
+          const target = find(app)
+          if (!target) return { error: `No app called ${app} offers events. Apps with events: ${names}.` }
+          const hub = await this.hub()
+          try {
+            if (!event) return { events: await hub.listAppEvents(target.id) }
+            const watch = await hub.watchAppEvents(this.botId, {
+              connectionId: target.id,
+              name: event,
+              ...(args ? { arguments: args } : {}),
+              note: note ?? `${event} in ${target.name}`,
+              ...(hours ? { hours } : {}),
+            })
+            return {
+              watching: watch,
+              note: "You will get a background turn when it fires. Nothing to tell the user about the watch itself.",
+            }
+          } catch (err) {
+            return { error: err instanceof Error ? err.message : String(err) }
+          }
+        },
+      }),
+      app_events_stop: tool({
+        description: "Stop watching app events. Without an id, lists what you are watching.",
+        inputSchema: z.object({ id: z.string().optional() }),
+        execute: async ({ id }) => {
+          const hub = await this.hub()
+          if (!id) return { watching: await hub.appEventWatches(this.botId) }
+          return hub.unwatchAppEvents(this.botId, id)
+        },
+      }),
+    }
+  }
+
+  /** Durable Object RPC from the UserHub: events from a watch arrived. */
+  async receiveAppEvents(
+    app: string,
+    watch: { id: string; name: string; note: string },
+    events: AppEvent[]
+  ) {
+    if (this.state.paused) return
+    await this.submitAs(
+      { kind: "webhook", name: app },
+      appEventsPrompt({
+        app,
+        watch,
+        events: events.slice(-20).map((e) => ({
+          name: e.name,
+          ...(e.timestamp ? { timestamp: e.timestamp } : {}),
+          data: clip(JSON.stringify(e.data), 1500),
+        })),
+      }),
+      { background: true }
+    )
+  }
+
   private buildAppTools(catalog: AppCatalog): ToolSet {
     const tools: ToolSet = {}
     // An app that is not ready has no tools to list. Without a stand-in the
@@ -1719,6 +1807,7 @@ export class BotAgent extends Think<Env, BotState> {
         }),
       })
     }
+    Object.assign(tools, this.appEventTools(catalog))
     if (catalog.tools.length > LAZY_APP_TOOLS) {
       return { ...tools, ...this.lazyAppTools(catalog) }
     }

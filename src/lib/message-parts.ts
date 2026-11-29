@@ -473,6 +473,12 @@ export function describeCall(call: ToolCall): string {
       const label = mcpLabel(str("tool"))
       return label.charAt(0).toUpperCase() + label.slice(1)
     }
+    case "app_events_watch":
+      return str("event")
+        ? `Watching ${str("app")} for ${str("event")}`
+        : `Checked what ${str("app")} can tell me`
+    case "app_events_stop":
+      return str("id") ? "Stopped watching" : "Checked what I'm watching"
     case "delegate_task":
       return `Gave ${str("to")} a task`
     case "attach_result_files":

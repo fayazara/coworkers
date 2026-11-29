@@ -6,6 +6,7 @@ import {
 } from "@modelcontextprotocol/client"
 import type { Connection as AgentConnection, ConnectionContext } from "agents"
 import { generateText } from "ai"
+import { z } from "zod"
 import webpush from "web-push"
 import { DEFAULT_MODEL_SETTINGS, isModelId } from "@/lib/models"
 import type { ModelSettings, ModelTestResult } from "@/lib/models"
@@ -22,6 +23,8 @@ import type {
 import type {
   BotState,
   AppCatalog,
+  AppEvent,
+  AppEventWatch,
   AppTool,
   BotAttachment,
   BotSummary,
@@ -132,6 +135,33 @@ function skillError(err: unknown) {
 /** MCP server id for a connection; it namespaces the connection's tools. */
 function serverId(connectionId: string) {
   return `c${connectionId}`
+}
+
+/** MCP Events extension (SEP-3415): apps that can tell bots what changed. */
+const EVENTS_EXTENSION = "io.modelcontextprotocol/events"
+/** Watches end on their own after this, unless the bot asks for longer. */
+const WATCH_DEFAULT_HOURS = 24
+const WATCH_MAX_HOURS = 7 * 24
+/** A bot can watch this many things at once. */
+const MAX_WATCHES_PER_BOT = 10
+/** Poll bounds, whatever the app suggests with nextPollMs. */
+const EVENT_POLL_MIN_S = 2
+const EVENT_POLL_MAX_S = 300
+/** A first poll picks up events from just before the watch started. */
+const WATCH_LOOKBACK_MS = 10 * 60_000
+
+const anyResult = z.looseObject({})
+
+interface WatchRow {
+  id: string
+  bot_id: string
+  connection_id: string
+  name: string
+  args: string | null
+  cursor: string | null
+  note: string
+  expires_at: number
+  failures: number
 }
 
 /** A checkout's status is read from Shop at most this often. */
@@ -291,6 +321,19 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
       id TEXT PRIMARY KEY,
       data TEXT NOT NULL,
       checked_at INTEGER NOT NULL
+    )`
+    // Bots waiting on an app's MCP events, polled by pollAppEvents.
+    this.sql`CREATE TABLE IF NOT EXISTS app_event_watches (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      args TEXT,
+      cursor TEXT,
+      note TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      failures INTEGER NOT NULL DEFAULT 0
     )`
     // Google sign-in was removed; drop any client secret a hub still holds.
     this.sql`DROP TABLE IF EXISTS google_client`
@@ -546,6 +589,7 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
       ...this.state,
       bots: this.state.bots.filter((b) => b.id !== botId),
     })
+    this.sql`DELETE FROM app_event_watches WHERE bot_id = ${botId}`
     // A step it was working on would never report back.
     for (const run of this.runs) {
       const index = run.steps.findIndex((s) => s.status === "running")
@@ -910,6 +954,7 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
       ...this.state,
       connections: this.state.connections.filter((c) => c.id !== connectionId),
     })
+    this.sql`DELETE FROM app_event_watches WHERE connection_id = ${connectionId}`
   }
 
   /**
@@ -1636,9 +1681,201 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
         status: c.status,
         tools: c.tools,
         ...(c.error ? { error: c.error } : {}),
+        ...(this.eventsClient(c.id) ? { events: true } : {}),
       })),
       tools,
     }
+  }
+
+  /** The MCP client for a connection whose server offers MCP Events. */
+  private eventsClient(connectionId: string) {
+    const client = this.mcp.mcpConnections[serverId(connectionId)]?.client
+    const caps = client?.getServerCapabilities() as
+      | { extensions?: Record<string, unknown> }
+      | undefined
+    return caps?.extensions?.[EVENTS_EXTENSION] ? client : null
+  }
+
+  private async requireEvents(connectionId: string) {
+    await this.mcp.waitForConnections({ timeout: 5000 })
+    const connection = this.state.connections.find((c) => c.id === connectionId)
+    if (!connection) throw new Error("That connection was removed.")
+    const client = this.eventsClient(connectionId)
+    if (!client) throw new Error(`${connection.name} does not offer events.`)
+    return { client, connection }
+  }
+
+  /** Durable Object RPC from a bot: the events an app can send. */
+  async listAppEvents(connectionId: string) {
+    const { client } = await this.requireEvents(connectionId)
+    const result = (await client.request(
+      { method: "events/list", params: {} },
+      anyResult
+    )) as { events?: { name: string; description?: string; inputSchema?: unknown }[] }
+    return (result.events ?? []).map((e) => ({
+      name: e.name,
+      description: e.description ?? "",
+      ...(e.inputSchema ? { arguments: e.inputSchema } : {}),
+    }))
+  }
+
+  /** Durable Object RPC from a bot: start waiting on an app's events. */
+  async watchAppEvents(
+    botId: string,
+    input: {
+      connectionId: string
+      name: string
+      arguments?: Record<string, unknown>
+      note: string
+      hours?: number
+    }
+  ): Promise<AppEventWatch> {
+    const { connection } = await this.requireEvents(input.connectionId)
+    const count = this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM app_event_watches WHERE bot_id = ${botId}`[0].n
+    if (count >= MAX_WATCHES_PER_BOT) {
+      throw new Error(
+        `You already watch ${MAX_WATCHES_PER_BOT} things. Stop one with app_events_stop first.`
+      )
+    }
+    const hours = Math.min(
+      WATCH_MAX_HOURS,
+      Math.max(1, input.hours ?? WATCH_DEFAULT_HOURS)
+    )
+    const watch: AppEventWatch = {
+      id: crypto.randomUUID().slice(0, 8),
+      connectionId: connection.id,
+      app: connection.name,
+      name: input.name,
+      ...(input.arguments ? { arguments: input.arguments } : {}),
+      note: input.note.slice(0, 300),
+      expiresAt: Date.now() + hours * 3600_000,
+    }
+    const args = input.arguments ? JSON.stringify(input.arguments) : null
+    this.sql`INSERT INTO app_event_watches
+      (id, bot_id, connection_id, name, args, cursor, note, created_at, expires_at)
+      VALUES (${watch.id}, ${botId}, ${watch.connectionId}, ${watch.name},
+        ${args}, NULL, ${watch.note}, ${Date.now()}, ${watch.expiresAt})`
+    // A first poll now, so a bad event name fails here and not later.
+    const row = this.sql<WatchRow>`
+      SELECT * FROM app_event_watches WHERE id = ${watch.id}`[0]
+    try {
+      await this.pollWatch(row)
+    } catch (err) {
+      this.sql`DELETE FROM app_event_watches WHERE id = ${watch.id}`
+      throw new Error(
+        `${connection.name} refused the watch: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+    await this.scheduleEventPoll(EVENT_POLL_MIN_S)
+    return watch
+  }
+
+  /** Durable Object RPC from a bot: stop a watch. */
+  async unwatchAppEvents(botId: string, id: string) {
+    const before = this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM app_event_watches WHERE id = ${id} AND bot_id = ${botId}`[0].n
+    this.sql`DELETE FROM app_event_watches WHERE id = ${id} AND bot_id = ${botId}`
+    return { stopped: before > 0 }
+  }
+
+  /** Durable Object RPC from a bot: what it is watching. */
+  async appEventWatches(botId: string): Promise<AppEventWatch[]> {
+    const names = new Map(this.state.connections.map((c) => [c.id, c.name]))
+    return this.sql<WatchRow>`
+      SELECT * FROM app_event_watches WHERE bot_id = ${botId}`.map((w) => ({
+      id: w.id,
+      connectionId: w.connection_id,
+      app: names.get(w.connection_id) ?? "A removed app",
+      name: w.name,
+      ...(w.args ? { arguments: JSON.parse(w.args) } : {}),
+      note: w.note,
+      expiresAt: w.expires_at,
+    }))
+  }
+
+  /**
+   * One events/poll for a watch. Moves its cursor and returns new events and
+   * how soon the app wants to be asked again.
+   */
+  private async pollWatch(w: WatchRow) {
+    const client = this.eventsClient(w.connection_id)
+    if (!client) throw new Error("The app is not connected or no longer offers events.")
+    const result = (await client.request(
+      {
+        method: "events/poll",
+        params: {
+          name: w.name,
+          ...(w.args ? { arguments: JSON.parse(w.args) } : {}),
+          ...(w.cursor ? { cursor: w.cursor } : { maxAgeMs: WATCH_LOOKBACK_MS }),
+        },
+      },
+      anyResult
+    )) as {
+      events?: { name?: string; timestamp?: string; data?: unknown }[]
+      cursor?: string
+      nextPollMs?: number
+    }
+    if (result.cursor) {
+      this.sql`UPDATE app_event_watches SET cursor = ${result.cursor}, failures = 0
+        WHERE id = ${w.id}`
+    }
+    const events: AppEvent[] = (result.events ?? []).map((e) => ({
+      name: e.name ?? w.name,
+      ...(e.timestamp ? { timestamp: e.timestamp } : {}),
+      data: e.data ?? null,
+    }))
+    return { events, nextPollMs: result.nextPollMs }
+  }
+
+  private async scheduleEventPoll(seconds: number) {
+    const at = Date.now() + seconds * 1000
+    const existing = this.getSchedules().filter(
+      (s) => s.callback === "pollAppEvents"
+    )
+    // One poll loop: keep the sooner of the two.
+    if (existing.some((s) => s.time * 1000 <= at)) return
+    for (const s of existing) await this.cancelSchedule(s.id)
+    await this.schedule(seconds, "pollAppEvents")
+  }
+
+  /** Schedule callback: poll every watch, hand new events to their bots. */
+  async pollAppEvents() {
+    this.sql`DELETE FROM app_event_watches WHERE expires_at < ${Date.now()}`
+    const watches = this.sql<WatchRow>`SELECT * FROM app_event_watches`
+    if (watches.length === 0) return
+    await this.mcp.waitForConnections({ timeout: 5000 })
+    let next = EVENT_POLL_MAX_S
+    for (const w of watches) {
+      try {
+        const { events, nextPollMs } = await this.pollWatch(w)
+        next = Math.min(next, Math.ceil((nextPollMs ?? 30_000) / 1000))
+        if (events.length) {
+          const app =
+            this.state.connections.find((c) => c.id === w.connection_id)?.name ??
+            "An app"
+          const bot = await this.bot(w.bot_id)
+          await bot.receiveAppEvents(
+            app,
+            { id: w.id, name: w.name, note: w.note },
+            events
+          )
+        }
+      } catch (err) {
+        // Sign-in lapsed, app down: back off, and give up after a while.
+        const failures = w.failures + 1
+        console.error("events/poll failed", w.name, err)
+        if (failures >= 20) {
+          this.sql`DELETE FROM app_event_watches WHERE id = ${w.id}`
+        } else {
+          this.sql`UPDATE app_event_watches SET failures = ${failures} WHERE id = ${w.id}`
+          next = Math.min(next, 60)
+        }
+      }
+    }
+    await this.scheduleEventPoll(
+      Math.max(EVENT_POLL_MIN_S, Math.min(EVENT_POLL_MAX_S, next))
+    )
   }
 
   /** The connection to one MCP endpoint, for a bot's connect_app card. */

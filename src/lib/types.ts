@@ -101,8 +101,29 @@ export interface AppTool {
 }
 
 export interface AppCatalog {
-  apps: Pick<Connection, "id" | "name" | "status" | "tools" | "error">[]
+  apps: (Pick<Connection, "id" | "name" | "status" | "tools" | "error"> & {
+    /** The app offers MCP Events (`io.modelcontextprotocol/events`). */
+    events?: boolean
+  })[]
   tools: AppTool[]
+}
+
+/** A bot waiting on an app's MCP events; the hub polls for them. */
+export interface AppEventWatch {
+  id: string
+  connectionId: string
+  app: string
+  name: string
+  arguments?: Record<string, unknown>
+  note: string
+  expiresAt: number
+}
+
+/** One event from an app, as a bot receives it. */
+export interface AppEvent {
+  name: string
+  timestamp?: string
+  data: unknown
 }
 
 export interface HubState {
