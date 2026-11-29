@@ -1,5 +1,6 @@
 import { Link, createFileRoute } from "@tanstack/react-router"
 import { AgentsSettings } from "@/components/agents-settings"
+import { AppearanceSettings } from "@/components/appearance-settings"
 import { GROUP_LIST } from "@/components/group"
 import { CaretRightIcon } from "@/components/icons"
 import { IntegrationsSettings } from "@/components/integrations-settings"
@@ -108,6 +109,8 @@ function Settings() {
               <SkillsSettings />
             ) : current.value === "spend" ? (
               <SpendSettings />
+            ) : current.value === "appearance" ? (
+              <AppearanceSettings />
             ) : (
               <AgentsSettings />
             )}

@@ -1,5 +1,6 @@
 import { RobotHead } from "robot-heads"
 import type { RobotHeadState } from "robot-heads"
+import { useStillRobots } from "@/lib/robot-motion"
 import { BOT_AVATARS, BOT_AVATAR_LOOKS } from "@/lib/types"
 import type { BotAvatarKind, BotStatus } from "@/lib/types"
 
@@ -42,6 +43,7 @@ export function BotAvatar({
   antenna = false,
   className,
 }: BotAvatarProps) {
+  const still = useStillRobots()
   const h = hash(avatar)
   // Bots created before robot-heads stored other avatar names; give them a
   // stable look instead.
@@ -57,8 +59,9 @@ export function BotAvatar({
       color={look.color}
       state={state ?? STATE_FOR_STATUS[status]}
       paused={paused}
+      static={still}
       size={size}
-      interactive={interactive}
+      interactive={interactive && !still}
       floorShadow={size >= 56}
       antenna={antenna}
       seed={(h % 1000) / 1000}

@@ -4,6 +4,7 @@ import {
   ArrowLeftIcon,
   BookOpenTextIcon,
   CoinsIcon,
+  EyeIcon,
   PlugsConnectedIcon,
   TerminalIcon,
 } from "@/components/icons"
@@ -38,6 +39,12 @@ export const SETTINGS_SECTIONS = [
     label: "Agents",
     detail: "Claude Code, Codex and other MCP clients",
     icon: TerminalIcon,
+  },
+  {
+    value: "appearance",
+    label: "Appearance",
+    detail: "Robot heads and how the app looks",
+    icon: EyeIcon,
   },
 ] as const
 

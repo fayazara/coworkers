@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { useHydrated } from "@tanstack/react-router"
 import { RobotHead } from "robot-heads"
+import { useStillRobots } from "@/lib/robot-motion"
 
 /** Matches BOT_AVATAR_LOOKS["blue-rectangle"] and the size in styles.css. */
 const COLOR = "#2b49a3"
@@ -24,6 +25,7 @@ function isInstalledPhone() {
  */
 export function LaunchSplash() {
   const hydrated = useHydrated()
+  const still = useStillRobots()
   const [phase, setPhase] = useState<"awake" | "leaving" | "gone">("awake")
   const [painted, setPainted] = useState(false)
 
@@ -51,8 +53,11 @@ export function LaunchSplash() {
   }, [hydrated])
 
   if (phase === "gone") return null
+  // Still heads get the still image, like reduced motion.
   const live =
-    hydrated && !matchMedia("(prefers-reduced-motion: reduce)").matches
+    hydrated &&
+    !still &&
+    !matchMedia("(prefers-reduced-motion: reduce)").matches
   return (
     <div
       className="launch-splash"

@@ -116,8 +116,8 @@ importers:
         specifier: ^4.0.1
         version: 4.0.1
       robot-heads:
-        specifier: ^0.3.0
-        version: 0.3.0(react@19.3.0)
+        specifier: ^0.4.0
+        version: 0.4.0(react@19.3.0)
       tailwindcss:
         specifier: ^4.3.3
         version: 4.3.3
@@ -4842,6 +4842,11 @@ packages:
 
   robot-heads@0.3.0:
     resolution: {integrity: sha512-JXGMp7Xl8jBl10T8JhBEaUrhtGpv/oqCs7CJEKCFDjhpv4DXplN/opMQslgQVcAi6I1s/0S3aAt5cJ/s7GfyaQ==}
+    peerDependencies:
+      react: '>=18.0.0'
+
+  robot-heads@0.4.0:
+    resolution: {integrity: sha512-fkEPzu+QcWfblGHO7rPtZmJZRZYNX4lfHhWWWVa1TcDGZ7iKrIJFY95XKlcS2yeDJF4un+CX/sKXbsxM8nYAWg==}
     peerDependencies:
       react: '>=18.0.0'
 
@@ -10066,6 +10071,10 @@ snapshots:
     optional: true
 
   robot-heads@0.3.0(react@19.3.0):
+    dependencies:
+      react: 19.3.0
+
+  robot-heads@0.4.0(react@19.3.0):
     dependencies:
       react: 19.3.0
 
