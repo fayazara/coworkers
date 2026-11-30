@@ -337,6 +337,11 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
     )`
     // Google sign-in was removed; drop any client secret a hub still holds.
     this.sql`DROP TABLE IF EXISTS google_client`
+    // Watches whose poll loop stopped (a deploy, or the bug where a poll
+    // dropped its own follow-up) pick up again.
+    if (this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM app_event_watches`[0].n) {
+      await this.scheduleEventPoll(EVENT_POLL_MIN_S)
+    }
     this.refreshDesk()
     await this.startSpend()
     // After an MCP sign-in completes, send the user back to Connections.
@@ -1829,9 +1834,12 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
   }
 
   private async scheduleEventPoll(seconds: number) {
-    const at = Date.now() + seconds * 1000
+    const now = Date.now()
+    const at = now + seconds * 1000
+    // Only polls still to come. The poll that is running now stays listed
+    // until it returns, and counting it as the sooner one would end the loop.
     const existing = this.getSchedules().filter(
-      (s) => s.callback === "pollAppEvents"
+      (s) => s.callback === "pollAppEvents" && s.time * 1000 > now
     )
     // One poll loop: keep the sooner of the two.
     if (existing.some((s) => s.time * 1000 <= at)) return
