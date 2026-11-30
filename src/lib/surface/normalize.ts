@@ -319,6 +319,17 @@ function normalizeProp(
       }
       return src
     }
+    case "srcs": {
+      const list = Array.isArray(raw) ? raw : [raw]
+      const srcs = list.map(safeSrc).filter((v): v is string => !!v)
+      if (srcs.length < list.length) {
+        ctx.warnings.push({
+          path,
+          message: "Use https image URLs or paths in your files; the others are dropped.",
+        })
+      }
+      return srcs.length ? srcs.slice(0, spec.max) : undefined
+    }
     case "field": {
       if (isPointer(raw)) return raw
       // A bare name ("subject", "reply.subject") is a slip with one meaning.

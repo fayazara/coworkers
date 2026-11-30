@@ -4,6 +4,7 @@
  */
 
 import { CATALOG, LIMITS, componentSpec } from "./catalog"
+import { embedFor } from "./embed"
 import {
   SURFACE_ID,
   bindingsOf,
@@ -83,27 +84,60 @@ function progressDrift(surface: Surface): Problem[] {
     }))
 }
 
-/** Cards whose button or action is missing its other half show no button. */
+/** Components whose items can each carry a button, and which prop holds them. */
+const ITEM_BUTTONS = { Cards: "items", Map: "places" } as const
+
+/** A component's button items, read as the renderer does (they may be bound). */
+function buttonItems(surface: Surface, node: SurfaceNode) {
+  const prop = ITEM_BUTTONS[node.type as keyof typeof ITEM_BUTTONS]
+  if (!prop) return null
+  const raw = node.props[prop]
+  const spec =
+    node.type === "Map" ? CATALOG.Map.props.places : CATALOG.Cards.props.items
+  return {
+    prop,
+    items: Array.isArray(raw)
+      ? (raw as Record<string, unknown>[])
+      : normalizeItemValues(resolve(raw, surface.data), spec),
+  }
+}
+
+/** Cards or places whose button or action is missing its other half show no button. */
 function cardButtons(surface: Surface): Problem[] {
+  return Object.values(surface.nodes).flatMap((n) => {
+    const found = buttonItems(surface, n)
+    if (!found) return []
+    return found.items.flatMap((item, i) =>
+      !item.button === !item.action
+        ? []
+        : [
+            {
+              path: `/nodes/${n.id}/${found.prop}/${i}`,
+              message: item.button
+                ? "This button has no action, so it is not shown. Add action: { say }."
+                : "This action has no button label, so it is not shown. Add button.",
+            },
+          ]
+    )
+  })
+}
+
+/** An Embed whose link is not one of the players shows nothing. */
+function embedLinks(surface: Surface): Problem[] {
   return Object.values(surface.nodes)
-    .filter((n) => n.type === "Cards")
+    .filter((n) => n.type === "Embed")
     .flatMap((n) => {
-      const raw = n.props.items
-      const items = Array.isArray(raw)
-        ? (raw as Record<string, unknown>[])
-        : normalizeItemValues(resolve(raw, surface.data), CATALOG.Cards.props.items)
-      return items.flatMap((item, i) =>
-        !item.button === !item.action
-          ? []
-          : [
-              {
-                path: `/nodes/${n.id}/items/${i}`,
-                message: item.button
-                  ? "This card's button has no action, so it is not shown. Add action: { say }."
-                  : "This card's action has no button label, so it is not shown. Add button.",
-              },
-            ]
-      )
+      const url = resolve(n.props.url, surface.data)
+      return embedFor(url)
+        ? []
+        : [
+            {
+              path: `/nodes/${n.id}/url`,
+              message: url
+                ? "Not a link this app can play, so nothing is shown. Embed takes YouTube, Vimeo, Loom, Spotify, Apple Music or SoundCloud links; put other links in Text or Cards."
+                : "Embed needs url: the video or track's link.",
+            },
+          ]
     })
 }
 
@@ -189,6 +223,7 @@ export function showSurface(
     ...unresolved(surface),
     ...progressDrift(surface),
     ...cardButtons(surface),
+    ...embedLinks(surface),
   ]
   return { ok: true, surface, ...(warnings.length ? { warnings } : {}) }
 }
@@ -267,7 +302,7 @@ export function updateSurface(
   if (problems.length) return fail(problems)
   next.version = prev.version + 1
   next.updatedAt = now
-  warnings.push(...unresolved(next), ...progressDrift(next), ...cardButtons(next))
+  warnings.push(...unresolved(next), ...progressDrift(next), ...cardButtons(next), ...embedLinks(next))
   return { ok: true, surface: next, ...(warnings.length ? { warnings } : {}) }
 }
 
@@ -344,13 +379,8 @@ export function actionAt(
       values: { step, label, done },
     }
   }
-  if (node.type === "Cards" && /^\d+$/.test(which)) {
-    // Items may be bound: read them as the renderer does.
-    const raw = node.props.items
-    const items = Array.isArray(raw)
-      ? (raw as Record<string, unknown>[])
-      : normalizeItemValues(resolve(raw, surface.data), CATALOG.Cards.props.items)
-    const item = items[Number(which)]
+  if (node.type in ITEM_BUTTONS && /^\d+$/.test(which)) {
+    const item = buttonItems(surface, node)?.items[Number(which)]
     const label = typeof item?.button === "string" ? item.button : undefined
     return item?.action && label
       ? { label, action: item.action as Action }

@@ -14,6 +14,8 @@ import {
   Text,
 } from "./content"
 import { Cards } from "./cards"
+import { MapView } from "./map"
+import { Embed } from "./media"
 import { SurfaceContext } from "./context"
 import type { SurfaceContextValue } from "./context"
 import {
@@ -45,6 +47,8 @@ const LEAVES: Record<string, Leaf> = {
   Stats,
   List,
   Cards,
+  Map: MapView,
+  Embed,
   Table,
   Callout,
   Text,
@@ -90,7 +94,8 @@ function isWide(surface: Surface) {
       n.type === "Table" ||
       n.type === "Split" ||
       n.type === "Form" ||
-      n.type === "Cards"
+      n.type === "Cards" ||
+      n.type === "Map"
   )
 }
 

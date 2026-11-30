@@ -37,6 +37,8 @@ export type PropSpec =
   | { kind: "url"; bind?: boolean; desc?: string }
   /** An image: an https URL or a path in the bot's files. */
   | { kind: "src"; required?: boolean; bind?: boolean; desc?: string }
+  /** A few images: https URLs or paths in the bot's files. */
+  | { kind: "srcs"; max: number; desc?: string }
   /** An input's JSON Pointer into the surface data. */
   | { kind: "field"; required?: boolean; desc?: string }
   | {
@@ -308,6 +310,107 @@ export const CATALOG = {
       caption: { kind: "text", max: LIMITS.detail },
     },
   },
+  Map: {
+    use: "Places on a map, with name pins, cards floating over it and a panel for the picked place (its photos, story and a tip): places to go, a day's route, where something is. Use it whenever the answer is about where things are.",
+    group: "content",
+    maxPerSurface: 1,
+    props: {
+      title: { kind: "text", max: 80, desc: "a heading, like San Francisco, your way" },
+      intro: {
+        kind: "text",
+        max: 160,
+        desc: "one line under the title: what this is or how to use it",
+      },
+      route: {
+        kind: "bool",
+        desc: "true joins the places in order with a line, for a route or an itinerary",
+      },
+      places: {
+        kind: "items",
+        min: 1,
+        max: 20,
+        required: true,
+        item: {
+          label: {
+            kind: "text",
+            max: LIMITS.label,
+            required: true,
+            desc: "the place's name",
+          },
+          lat: {
+            kind: "number",
+            min: -90,
+            max: 90,
+            required: true,
+            desc: "latitude from your source, to 5 decimals",
+          },
+          lng: {
+            kind: "number",
+            min: -180,
+            max: 180,
+            required: true,
+            desc: "longitude from your source, to 5 decimals",
+          },
+          detail: {
+            kind: "text",
+            max: 60,
+            desc: "a short line: what it is, how long, rating",
+          },
+          image: { kind: "src", desc: "its main photo, an https URL from the source" },
+          photos: {
+            kind: "srcs",
+            max: 2,
+            desc: "up to 2 more photos of it, https URLs from the source",
+          },
+          about: {
+            kind: "text",
+            max: 400,
+            desc: "a few sentences: what it is and why go",
+          },
+          tip: {
+            kind: "text",
+            max: 200,
+            desc: "one practical tip for before you go",
+          },
+          url: { kind: "url", desc: "its page" },
+          tag: { kind: "text", max: 24, desc: "a 1-2 word note, like Open now" },
+          tone: { ...tone, desc: "colours the tag" },
+          button: {
+            kind: "text",
+            max: 32,
+            desc: 'a button in its panel, like "Book a table"; needs action',
+          },
+          action: {
+            kind: "action",
+            only: ["say", "link"],
+            desc: "what button does: a say written as the user's whole request",
+          },
+        },
+      },
+    },
+  },
+  Embed: {
+    use: "Plays a video or music in place from its link: YouTube (videos, Shorts), Vimeo, Loom, Spotify (track, album, playlist, episode, show, artist), Apple Music or SoundCloud. One Embed per video or track.",
+    group: "content",
+    props: {
+      url: {
+        kind: "url",
+        bind: true,
+        desc: "the link exactly as the source gave it",
+      },
+      title: {
+        kind: "text",
+        max: LIMITS.label,
+        desc: "what it is, shown before it plays",
+      },
+      start: {
+        kind: "number",
+        min: 0,
+        max: 86400,
+        desc: "videos: start this many seconds in, to jump to the part that answers",
+      },
+    },
+  },
   Section: {
     use: "Groups related components under a small heading.",
     group: "layout",
@@ -445,6 +548,17 @@ export const SUGGEST: Record<string, string> = {
   Carousel: "Cards",
   Products: "Cards",
   ProductGrid: "Cards",
+  Location: "Map",
+  Places: "Map",
+  Pin: "Map",
+  Video: "Embed",
+  YouTube: "Embed",
+  Youtube: "Embed",
+  Spotify: "Embed",
+  Audio: "Embed",
+  Music: "Embed",
+  Player: "Embed",
+  Iframe: "Embed",
   Box: "Section",
   Container: "Section",
   Button: "Actions",

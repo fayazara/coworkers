@@ -54,6 +54,9 @@ import {
   WebhookIcon as Webhook,
   WorkflowIcon as Workflow,
   PlayIcon as Play,
+  MapsIcon as Maps,
+  Location01Icon as Location,
+  Navigation03Icon as Navigation,
   ArrowLeft01Icon as ChevronLeft,
   CheckmarkCircle02Icon as CheckCircle,
   MinusSignIcon as Minus,
@@ -140,6 +143,9 @@ export const PaperclipIcon = icon(Attachment, "PaperclipIcon")
 export const PlugsConnectedIcon = icon(Plug, "PlugsConnectedIcon")
 export const PipelineIcon = icon(Workflow, "PipelineIcon")
 export const PlayIcon = icon(Play, "PlayIcon")
+export const MapIcon = icon(Maps, "MapIcon")
+export const PinIcon = icon(Location, "PinIcon")
+export const DirectionsIcon = icon(Navigation, "DirectionsIcon")
 export const PlusIcon = icon(Add, "PlusIcon")
 export const PowerIcon = icon(Power, "PowerIcon")
 export const ShoppingBagIcon = icon(ShoppingBag, "ShoppingBagIcon")

@@ -85,18 +85,22 @@ function Photo({
   )
 }
 
-function CardButton({
+export function CardButton({
   target,
   label,
   action,
+  primary = false,
 }: {
   target: string
   label: string
   action: Action
+  /** The one main thing to do: larger and filled. */
+  primary?: boolean
 }) {
   const { canSay, busy, press, pending } = useSurface()
-  const className =
-    "pressable mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-kumo-default ring-1 ring-kumo-line outline-none hover:bg-(--fill-hover) focus-visible:ring-2 focus-visible:ring-kumo-focus disabled:cursor-default disabled:opacity-50"
+  const className = primary
+    ? "pressable flex h-11 w-full items-center justify-center gap-1.5 rounded-full bg-kumo-contrast px-4 text-[14px] font-semibold text-kumo-inverse outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-kumo-focus focus-visible:ring-offset-2 disabled:cursor-default disabled:opacity-50"
+    : "pressable mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-kumo-default ring-1 ring-kumo-line outline-none hover:bg-(--fill-hover) focus-visible:ring-2 focus-visible:ring-kumo-focus disabled:cursor-default disabled:opacity-50"
   if ("link" in action) {
     const href = safeUrl(action.link)
     if (!href) return null
