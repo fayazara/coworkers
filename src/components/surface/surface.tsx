@@ -13,6 +13,7 @@ import {
   Table,
   Text,
 } from "./content"
+import { Cards } from "./cards"
 import { SurfaceContext } from "./context"
 import type { SurfaceContextValue } from "./context"
 import {
@@ -43,6 +44,7 @@ type Container = (props: {
 const LEAVES: Record<string, Leaf> = {
   Stats,
   List,
+  Cards,
   Table,
   Callout,
   Text,
@@ -84,7 +86,11 @@ function NodeView({
 /** Wide components need the whole column; the rest line up with bubbles. */
 function isWide(surface: Surface) {
   return Object.values(surface.nodes).some(
-    (n) => n.type === "Table" || n.type === "Split" || n.type === "Form"
+    (n) =>
+      n.type === "Table" ||
+      n.type === "Split" ||
+      n.type === "Form" ||
+      n.type === "Cards"
   )
 }
 

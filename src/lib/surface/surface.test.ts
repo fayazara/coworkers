@@ -231,7 +231,7 @@ describe("showSurface and updateSurface", () => {
     )
     const text = surfaceForModel(bad)
     expect(text).toContain("/layout/0/type")
-    expect(text).toContain("Use Split")
+    expect(text).toContain("Use Cards")
     const good = surfaceForModel(showSurface(watch, undefined, new Set()))
     expect(good).toContain('update_surface with id "macbook-watch"')
     expect(good).not.toContain("₹91,500")
@@ -341,6 +341,65 @@ describe("ticking steps", () => {
       layout: [{ type: "Steps", id: "s", items: [{ label: "A", state: "pending" }] }],
     })
     expect(actionAt(plain, "s#0")).toBeNull()
+  })
+})
+
+describe("cards", () => {
+  const products = {
+    id: "kitchen",
+    layout: [{ type: "Cards", id: "c", items: { $bind: "/items" } }],
+    data: {
+      items: [
+        {
+          label: "Oak Chopping Board",
+          image: "https://shop.example/images/oak.webp",
+          value: "$38",
+          url: "https://shop.example/p/oak",
+          tag: "Top rated",
+          tone: "good",
+          button: "Add to bag",
+          action: { say: "Add the Oak Chopping Board to my bag" },
+        },
+        { label: "Milk Pan", image: "javascript:alert(1)", button: "Add" },
+      ],
+    },
+  }
+
+  it("finds a card's button through bound items", () => {
+    const out = showSurface(products, undefined, new Set(), 1000)
+    if (!out.ok) throw new Error(JSON.stringify(out.problems))
+    expect(actionAt(out.surface, "c#0")).toEqual({
+      label: "Add to bag",
+      action: { say: "Add the Oak Chopping Board to my bag" },
+    })
+    // A button without an action is not a button, and the bot hears why.
+    expect(actionAt(out.surface, "c#1")).toBeNull()
+    expect(out.warnings?.map((w) => w.path)).toContain("/nodes/c/items/1")
+  })
+
+  it("never lets an event or an unsafe image onto a card", () => {
+    const out = normalizeLayout([
+      {
+        type: "Cards",
+        items: [
+          {
+            label: "Pan",
+            image: "javascript:alert(1)",
+            button: "Buy",
+            action: { event: "buy" },
+          },
+        ],
+      },
+    ])
+    const item = (out.value.nodes.n0.props.items as Record<string, unknown>[])[0]
+    expect(item.image).toBeUndefined()
+    expect(item.action).toBeUndefined()
+  })
+
+  it("points models that reach for a grid at Cards", () => {
+    const out = normalizeLayout([{ type: "Grid", items: [] }])
+    expect(out.problems[0].message).toContain("Use Cards")
+    expect(describeCatalog()).toContain("- Cards:")
   })
 })
 

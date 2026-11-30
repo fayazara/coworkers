@@ -143,7 +143,58 @@ export const CATALOG = {
           url: { kind: "url" },
           tag: { kind: "text", max: 24, desc: "a 1-2 word verdict" },
           tone: { ...tone, desc: "colours the tag" },
-          image: { kind: "src", desc: "a thumbnail" },
+          image: {
+            kind: "src",
+            desc: "its picture: the https image URL from the source (imageUrl, thumbnail)",
+          },
+        },
+      },
+    },
+  },
+  Cards: {
+    use: "Things with a picture (products, places, listings, books, albums) as a grid of photo cards. Use it instead of List whenever the things have images.",
+    group: "content",
+    props: {
+      title: { kind: "text", max: 80 },
+      items: {
+        kind: "items",
+        min: 1,
+        max: 12,
+        required: true,
+        item: {
+          label: {
+            kind: "text",
+            max: LIMITS.label,
+            required: true,
+            desc: "the name",
+          },
+          image: {
+            kind: "src",
+            desc: "its picture: the https image URL from the source (imageUrl, thumbnail)",
+          },
+          value: { kind: "text", max: LIMITS.value, desc: "price or count" },
+          detail: {
+            kind: "text",
+            max: LIMITS.detail,
+            desc: "one short fact: rating, size, where",
+          },
+          url: { kind: "url", desc: "tapping the card opens it" },
+          tag: {
+            kind: "text",
+            max: 24,
+            desc: "a 1-2 word verdict shown on the photo",
+          },
+          tone: { ...tone, desc: "colours the tag" },
+          button: {
+            kind: "text",
+            max: 24,
+            desc: 'a short button under the card, like "Add to bag"; needs action',
+          },
+          action: {
+            kind: "action",
+            only: ["say", "link"],
+            desc: "what button does: a say written as the user's whole request",
+          },
         },
       },
     },
@@ -244,7 +295,7 @@ export const CATALOG = {
     },
   },
   Image: {
-    use: "A picture: a screenshot from your files or an https image.",
+    use: "One picture on its own: a screenshot from your files or an https image. For several things with pictures, use Cards.",
     group: "content",
     props: {
       src: {
@@ -389,7 +440,11 @@ export const SUGGEST: Record<string, string> = {
   Card: "Section",
   Column: "Section",
   Row: "Split",
-  Grid: "Split",
+  Grid: "Cards",
+  Gallery: "Cards",
+  Carousel: "Cards",
+  Products: "Cards",
+  ProductGrid: "Cards",
   Box: "Section",
   Container: "Section",
   Button: "Actions",

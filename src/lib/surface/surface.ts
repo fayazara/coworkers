@@ -3,12 +3,13 @@
  * copy, the checks on a button press, and what the model reads back.
  */
 
-import { LIMITS, componentSpec } from "./catalog"
+import { CATALOG, LIMITS, componentSpec } from "./catalog"
 import {
   SURFACE_ID,
   bindingsOf,
   cleanText,
   normalizeData,
+  normalizeItemValues,
   normalizeLayout,
 } from "./normalize"
 import {
@@ -80,6 +81,30 @@ function progressDrift(surface: Surface): Problem[] {
         ? `This bar will not move with the Steps. Bind value to the steps' items, { "$bind": "${steps.props.items.$bind}" }, and it counts the steps done.`
         : 'This bar will not move with the Steps. Put the steps in data, bind both Steps items and this value to that pointer, and the bar counts the steps done.',
     }))
+}
+
+/** Cards whose button or action is missing its other half show no button. */
+function cardButtons(surface: Surface): Problem[] {
+  return Object.values(surface.nodes)
+    .filter((n) => n.type === "Cards")
+    .flatMap((n) => {
+      const raw = n.props.items
+      const items = Array.isArray(raw)
+        ? (raw as Record<string, unknown>[])
+        : normalizeItemValues(resolve(raw, surface.data), CATALOG.Cards.props.items)
+      return items.flatMap((item, i) =>
+        !item.button === !item.action
+          ? []
+          : [
+              {
+                path: `/nodes/${n.id}/items/${i}`,
+                message: item.button
+                  ? "This card's button has no action, so it is not shown. Add action: { say }."
+                  : "This card's action has no button label, so it is not shown. Add button.",
+              },
+            ]
+      )
+    })
 }
 
 function deskPin(raw: unknown, path: string, problems: Problem[]) {
@@ -163,6 +188,7 @@ export function showSurface(
     ...data.warnings,
     ...unresolved(surface),
     ...progressDrift(surface),
+    ...cardButtons(surface),
   ]
   return { ok: true, surface, ...(warnings.length ? { warnings } : {}) }
 }
@@ -241,7 +267,7 @@ export function updateSurface(
   if (problems.length) return fail(problems)
   next.version = prev.version + 1
   next.updatedAt = now
-  warnings.push(...unresolved(next), ...progressDrift(next))
+  warnings.push(...unresolved(next), ...progressDrift(next), ...cardButtons(next))
   return { ok: true, surface: next, ...(warnings.length ? { warnings } : {}) }
 }
 
@@ -287,7 +313,7 @@ export function surfaceLine(surface: Surface): string {
 
 /**
  * The button a press names. Targets are `<nodeId>#<index>` for Actions
- * items and Steps, and `<nodeId>#submit` / `<nodeId>#secondary` for a Form.
+ * items, Cards buttons and Steps, and `<nodeId>#submit` / `<nodeId>#secondary` for a Form.
  * A step's tick carries its own values: which step, and which way.
  */
 export function actionAt(
@@ -317,6 +343,18 @@ export function actionAt(
       action: tick,
       values: { step, label, done },
     }
+  }
+  if (node.type === "Cards" && /^\d+$/.test(which)) {
+    // Items may be bound: read them as the renderer does.
+    const raw = node.props.items
+    const items = Array.isArray(raw)
+      ? (raw as Record<string, unknown>[])
+      : normalizeItemValues(resolve(raw, surface.data), CATALOG.Cards.props.items)
+    const item = items[Number(which)]
+    const label = typeof item?.button === "string" ? item.button : undefined
+    return item?.action && label
+      ? { label, action: item.action as Action }
+      : null
   }
   if (node.type === "Actions" && /^\d+$/.test(which)) {
     const item = (node.props.items as Record<string, unknown>[] | undefined)?.[
