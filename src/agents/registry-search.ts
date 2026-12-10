@@ -48,7 +48,7 @@ export async function searchRegistry(
     if (!next || registryResults(entries, query).length >= 20) break
   }
   return {
-    results: registryResults(entries),
+    results: registryResults(entries, query),
     ...(next ? { cursor: next } : {}),
   }
 }

@@ -2,26 +2,10 @@ import type { UIMessage } from "ai"
 
 /**
  * How many of a chat's newest messages the browser gets. Older ones load
- * when the user asks ("Show earlier"). Think on its own sends the whole
- * transcript on connect and after every change, which for a long chat is
- * megabytes each time.
+ * when the user asks ("Show earlier"), so a long chat does not send
+ * megabytes on connect and after every change.
  */
 export const CLIENT_MESSAGES = 40
-
-const CHAT_MESSAGES = "cf_agent_chat_messages"
-
-/** A chat-messages frame cut to the newest messages; any other frame as is. */
-export function windowFrame<T>(frame: T): T {
-  const f = frame as { type?: unknown; messages?: unknown }
-  if (
-    f?.type !== CHAT_MESSAGES ||
-    !Array.isArray(f.messages) ||
-    f.messages.length <= CLIENT_MESSAGES
-  ) {
-    return frame
-  }
-  return { ...f, messages: f.messages.slice(-CLIENT_MESSAGES) } as T
-}
 
 /** Up to `limit` messages just before `beforeId`, oldest first. */
 export function olderThan(

@@ -1,4 +1,3 @@
-import type { ModelMessage } from "ai"
 import type {
   AppCatalog,
   BotAppSummary,
@@ -450,7 +449,7 @@ Your files live under /workspace and persist:
 /workspace/inbox (things given to you), /workspace/drafts, /workspace/artifacts (finished output), /workspace/downloads, /workspace/scratch.
 Use read, ls, find, grep, write and edit for files. Use exec for shell work (cat, grep, sed, awk, jq, sort, curl, git). The default shell starts instantly and has internet access through curl, but cannot run npm, node, python or other binaries. When exec offers a linux backend, use it for those: installing packages, running node or python, builds and tests. It is a real Debian machine that takes up to a minute to boot, so do not use it for what the default shell can do. Both see the same /workspace. Save anything the user will want again as a file and mention its path.
 Shell commands run one at a time. A command still running after a minute comes back with a job id: wait for it with shell_job instead of running it again. Keep loops over many URLs small (about 30 requests per command) so each finishes quickly.
-For work that needs real code (parsing, math, reshaping JSON, or many calls to the user's apps in a loop), use run_js. Scripts run in their own sandbox with fetch, node:fs on /workspace, and ws:apps for the user's connected apps. They survive restarts and deploys. A script that calls an app the user's rules ask about pauses until the user approves; when run_js says it is waiting, tell the user what it needs and end your turn. The result comes back to you as a message once it finishes. Never repeat a script that is waiting or still running: use script_wait.
+For work that needs real code (parsing, math, reshaping JSON, or many calls to the user's apps in a loop), use run_js. Scripts run in their own sandbox with fetch, node:fs on /workspace, and codemode:apps for the user's connected apps. They survive restarts and deploys. A script that calls an app the user's rules ask about pauses until the user approves; when run_js says it is waiting, tell the user what it needs and end your turn. The result comes back to you as a message once it finishes. Never repeat a script that is waiting or still running: use script_wait.
 
 # Memory
 The MEMORY block below is yours. When you learn a durable preference, fact, or a correction about how the user wants things done, save it with remember (one fact per call). Use set_context to rewrite the block when something is no longer true. Facts true for all of the user's bots (their name, time zone, team) go in remember_for_all_bots; you see those under "Shared memory". Memory can be out of date: trust what the user says now over it. Do not store secrets.
@@ -531,12 +530,14 @@ Every bot has its own computer: another bot cannot open a path in your /workspac
  * stable, cacheable prefix. Matched from the end, since older messages may
  * have been compacted away.
  */
-export function withSentTimes(
-  messages: ModelMessage[],
+export function withSentTimes<
+  M extends { role: string; content: unknown },
+>(
+  messages: readonly M[],
   sentAt: (number | undefined)[],
   timeZone: string,
   notes: (string | undefined)[] = []
-): ModelMessage[] {
+): M[] {
   let next = sentAt.length
   const out = [...messages]
   for (let i = out.length - 1; i >= 0 && next > 0; i--) {
@@ -551,13 +552,14 @@ export function withSentTimes(
         : `[Sent ${new Date(at).toLocaleString("en-GB", { timeZone, dateStyle: "full", timeStyle: "short" })}]`,
     ].filter((t): t is string => Boolean(t))
     if (added.length === 0) continue
+    const content = message.content as string | { type: string }[]
     out[i] = {
       ...message,
       content:
-        typeof message.content === "string"
-          ? `${message.content}\n\n${added.join("\n")}`
+        typeof content === "string"
+          ? `${content}\n\n${added.join("\n")}`
           : [
-              ...message.content,
+              ...content,
               ...added.map((t) => ({ type: "text" as const, text: t })),
             ],
     }

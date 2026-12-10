@@ -22,7 +22,8 @@ export function statSize(values: (string | undefined)[]): "lg" | "md" | "sm" {
 
 /** Keep "mid-market" on one line: hyphens inside words do not break. */
 export function keepHyphens(text: string) {
-  return text.replace(/(\w)-(\w)/g, "$1‑$2")
+  // Lookarounds, so "x-y-z" keeps both: a match does not use up the "y".
+  return text.replace(/(?<=\w)-(?=\w)/g, "‑")
 }
 
 /** Text for a value of any type, or undefined when there is nothing to show. */
@@ -39,7 +40,7 @@ export function checkFieldValue(
   const empty =
     value === undefined ||
     value === null ||
-    value === "" ||
+    (typeof value === "string" && value.trim() === "") ||
     (Array.isArray(value) && value.length === 0)
   if (empty) return rules.required ? "Required" : null
   if (typeof value !== "string") return null

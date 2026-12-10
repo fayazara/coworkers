@@ -16,7 +16,7 @@ import {
   ContainerBackend,
   WorkspaceContainerAPI,
 } from "@cloudflare/computer/backends/container"
-import { WorkerJavaScriptBackend } from "@cloudflare/computer/backends/worker-javascript"
+import { CodemodeBackend } from "@cloudflare/computer/backends/codemode"
 import { WorkerShellBackend } from "@cloudflare/computer/backends/worker-shell"
 import curl from "@cloudflare/computer/shell/curl"
 import jq from "@cloudflare/computer/shell/jq"
@@ -32,30 +32,56 @@ import type { UnseenReaction } from "@/lib/reactions"
 import { firstLookPolicy } from "./first-look"
 import { searchRegistry } from "./registry-search"
 import { publisherOf } from "@/lib/mcp-registry"
-import { Think } from "@cloudflare/think"
-import type {
-  ChatResponseResult,
-  ThinkIntervalSchedule,
-  PrepareStepContext,
-  StepConfig,
-  ThinkScheduledTasks,
-  ToolCallContext,
-  ToolCallDecision,
-  ToolCallResultContext,
-  TurnConfig,
-  TurnContext,
-} from "@cloudflare/think"
-import { createBrowserRuntime } from "@cloudflare/think/tools/browser"
-import type { BrowserRuntime } from "@cloudflare/think/tools/browser"
+import { createBrowserRuntime } from "agents/browser/ai"
+import type { BrowserRuntime } from "agents/browser/ai"
 import { exports } from "cloudflare:workers"
-import { callable, getAgentByName } from "agents"
-import { CHAT_MESSAGE_TYPES } from "agents/chat"
+import { Agent, callable, getAgentByName } from "agents"
+import type { Connection } from "agents"
+import { PiHarness, skills as piSkills } from "agents/harness/pi"
+import { createModels } from "@earendil-works/pi-ai/models"
+import type { Api, Model } from "@earendil-works/pi-ai"
 import {
-  CLIENT_MESSAGES,
-  olderThan,
-  windowFrame,
-} from "@/lib/transcript-window"
-import type { ContextConfig } from "agents/context"
+  GenerationTask,
+  Harness,
+  ToolTask,
+  createRegistry,
+  hook,
+} from "@earendil-works/pi-durable"
+import type {
+  Extension,
+  HookApi,
+  TaskId,
+  ToolHookCall,
+  ToolRegistration,
+} from "@earendil-works/pi-durable"
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
+import { CLIENT_MESSAGES, olderThan } from "@/lib/transcript-window"
+import { adaptTools, approvalOf, finalResult } from "./pi/tools"
+import {
+  APPROVAL_KEY,
+  ApprovalSignal,
+  EXPIRED_REASON,
+  SUPERSEDED_CHOICE,
+  SUPERSEDED_REASON,
+  permissionsExtension,
+} from "./pi/permissions"
+import type { GateHost, Verdict } from "./pi/permissions"
+import {
+  autoStopped,
+  autoVerdict,
+  recentEntries,
+  reviewAction,
+  reviewTranscript,
+} from "./pi/auto-mode"
+import { BotThread } from "./pi/thread"
+import type { RunEnd } from "./pi/thread"
+import {
+  INPUT_KIND,
+  NOTICE_KIND,
+  assistantMessage,
+  replyId,
+} from "./pi/transcript"
+import type { InputData, InputSource, NoticeData } from "./pi/transcript"
 import { isAutoReplyEmail } from "agents/email"
 import { emailDirectory } from "./email-directory"
 import {
@@ -65,7 +91,7 @@ import {
 } from "./email-routing"
 import type { AgentEmail } from "agents/email"
 import { jsonSchema, tool } from "ai"
-import type { JSONSchema7, StepResult, ToolSet, UIMessage } from "ai"
+import type { JSONSchema7, ToolSet, UIMessage } from "ai"
 import PostalMime from "postal-mime"
 import type { ModelSettings } from "@/lib/models"
 import { z } from "zod"
@@ -185,7 +211,7 @@ import { LoopGuard, TurnBudget, shapeToolResults } from "./guards"
 import { failureCard, replyCard, scriptCard, waitingCard } from "./desk"
 import type { DemoBotSeed } from "./demo-seed"
 import { MAX_MEMORY_CHARS, appendFact } from "./memory"
-import { languageModel, pickModel } from "./models"
+import { fallbackFor, piAI, pickModel } from "./models"
 import {
   MAX_SECRET_RESPONSE_CHARS,
   SECRET_REQUEST_TIMEOUT_MS,
@@ -219,7 +245,7 @@ import {
   actionAt,
   checkActionValues,
   showSurface,
-  surfaceEndsStep,
+  surfaceDone,
   surfaceForModel,
   surfaceLine,
   updateSurface,
@@ -431,6 +457,14 @@ function stripMeta(item: AppItem) {
   return rest
 }
 
+/** How a turn ended, for the work that follows it. */
+interface TurnResult {
+  status: "completed" | "aborted" | "error"
+  /** The bot's reply: its whole stretch of work after the input. */
+  message: UIMessage
+  error?: string
+}
+
 interface RoutinePayload {
   id: string
   name: string
@@ -504,23 +538,6 @@ function pendingApprovalId(part: UIMessage["parts"][number]): string | null {
   return p.approval?.id ?? p.toolCallId ?? null
 }
 
-/** Close an approval nobody answered, so the card stops asking. */
-function expireApproval(
-  part: UIMessage["parts"][number],
-  reason = "Nobody answered within 24 hours, so this was not done."
-): UIMessage["parts"][number] {
-  const p = part as { approval?: Record<string, unknown> }
-  return {
-    ...part,
-    state: "output-denied",
-    approval: {
-      ...p.approval,
-      approved: false,
-      reason,
-    },
-  } as UIMessage["parts"][number]
-}
-
 /** A Browser Run crawl the bot started, polled until it finishes. */
 interface CrawlJob {
   id: string
@@ -564,6 +581,21 @@ function textOf(message: UIMessage | undefined) {
       .replace(/\s+/g, " ")
       .trim()
   )
+}
+
+/**
+ * A key as Pi's operation id: Pi refuses an empty id, and one with a NUL
+ * or a lone surrogate. Undefined when nothing is left.
+ */
+function operationId(key: string | undefined) {
+  if (!key) return undefined
+  let out = ""
+  for (const char of key) {
+    const code = char.codePointAt(0) ?? 0
+    if (code === 0 || (code >= 0xd800 && code <= 0xdfff)) continue
+    out += char
+  }
+  return out || undefined
 }
 
 function clip(text: string, max: number) {
@@ -720,10 +752,13 @@ function unwrapToolResult(result: unknown) {
 }
 
 /**
- * One per bot (instance name = `<userId>:<botId>`). A Think agent with its
- * own chat history, memory, routines, computer (files + shell) and browser.
+ * One per bot (instance name = `<userId>:<botId>`). An Agent with Pi as its
+ * harness: its own chat history, memory, routines, computer (files + shell)
+ * and browser. Pi runs the turns (the model loop, tool calls, retries,
+ * crash recovery) on this object's SQLite; the bot gives it tools, a
+ * prompt, and a permission gate, and projects Pi's transcript as its chat.
  */
-export class BotAgent extends Think<Env, BotState> {
+export class BotAgent extends Agent<Env, BotState> {
   initialState: BotState = {
     name: NEW_BOT_NAME,
     avatar: "blue-rectangle",
@@ -736,7 +771,8 @@ export class BotAgent extends Think<Env, BotState> {
     apps: [],
   }
 
-  override maxSteps = 40
+  /** Most tool rounds one turn takes before Pi ends it. */
+  static readonly MAX_TURNS = 40
 
   /** Tools from the user's connections, refreshed from the hub each turn. */
   #appTools: ToolSet = {}
@@ -746,16 +782,16 @@ export class BotAgent extends Think<Env, BotState> {
    * Scripts (run_js): JavaScript in a fresh Dynamic Worker. "replay" makes a
    * run survive a deploy or crash: it restarts and every call it already
    * made is answered from a journal, so nothing it did happens twice. It is
-   * also what lets an app call pause for the user's OK (see ws:apps).
+   * also what lets an app call pause for the user's OK (see codemode:apps).
    */
-  #js = new WorkerJavaScriptBackend({
+  #js = new CodemodeBackend({
     id: "js",
     loader: this.env.LOADER,
     egress: { mode: "direct" },
     onInterrupt: "replay",
     defaultTimeoutMs: SCRIPT_TIMEOUT_MS,
     maxTimeoutMs: SCRIPT_TIMEOUT_MS,
-    modules: { "ws:apps": this.appsModule() },
+    modules: { "codemode:apps": this.appsModule() },
     onWait: (call) => this.scriptWaiting(call),
   })
 
@@ -784,7 +820,7 @@ export class BotAgent extends Think<Env, BotState> {
    * a shell and a JavaScript runtime in Dynamic Workers, and a Linux
    * container for real binaries when the deployment has one.
    */
-  override workspace = new Workspace({
+  workspace = new Workspace({
     storage: this.ctx.storage as unknown as DurableObjectStorageLike,
     backends: [
       new WorkerShellBackend({
@@ -826,15 +862,76 @@ export class BotAgent extends Think<Env, BotState> {
     string,
     { command: string; startedAt: number; result: Promise<unknown> }
   >()
-  /** In memory only: a restart ends any turn, and onStart resets status. */
-  #turnActive = false
   #lastActivity = 0
+  /** Unattended auto-mode blocks in a row this run (see `autoStopped`). */
+  #autoBlocks = 0
+  /** The account's background model for the auto-mode reviewer. */
+  #reviewModel?: string
+
+  // ── Pi ──────────────────────────────────────────────────────────────
+
   /**
-   * Desk answers that came in while a turn was still streaming, by approval
-   * id. Applied when the turn ends: answering mid-step makes the server go on
-   * while the chat is still reading the step, and it loses the tool's result.
+   * Pi's extensions: the bot's tools, its prompt sections, the permission
+   * gate and the turn hooks. Installed when Pi opens, and again before each
+   * turn (app tools and skills change with the user's connections).
    */
-  #heldApprovals = new Map<string, boolean>()
+  readonly registry = createRegistry()
+
+  /** Workers AI and AI Gateway as Pi's model provider. */
+  #ai = piAI(this.env)
+  #piModels = createModels()
+
+  readonly harness = new PiHarness({
+    harness: async ({ storage, context, instrument }) => {
+      this.#piModels.setProvider(this.#ai.provider)
+      this.installCore()
+      return Harness.open(
+        storage,
+        instrument({
+          models: this.#piModels,
+          registry: this.registry,
+          settings: {
+            // Doubling from a second: about 30 seconds for a rate-limited
+            // model to recover before the turn fails.
+            retry: { enabled: true, maxRetries: 5, baseDelayMs: 1000 },
+          },
+          onReport: (report) => console.warn("pi report", report),
+        }),
+        context
+      )
+    },
+    defaults: {
+      model: this.#ai(this.env.MODEL),
+      thinkingLevel: "low",
+      maxTurns: BotAgent.MAX_TURNS,
+    },
+    agentName: "bot",
+  })
+
+  /** The chat: Pi's transcript as messages, mirrored to open chats. */
+  readonly thread = new BotThread({
+    harness: this.harness,
+    sql: this.ctx.storage.sql,
+    broadcast: (data) => this.broadcast(data),
+    events: {
+      runStarted: () => this.runStarted(),
+      runEnded: (end) => void this.runEnded(end),
+    },
+  })
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    // Before the lifecycle starts: the SDK opens Pi before onStart, and
+    // opening it reads the thread's tables (installCore → asCaller →
+    // this.messages), so a brand-new bot needs them now.
+    this.thread.init()
+    this.lifecycle.use(this.harness)
+  }
+
+  /** The thread as the UI renders it. */
+  get messages(): UIMessage[] {
+    return this.thread.messages
+  }
 
   #surfaceStore?: SurfaceStore
 
@@ -955,7 +1052,7 @@ export class BotAgent extends Think<Env, BotState> {
             messageId: message.id,
             said: textOf(message),
             at:
-              this.ctx.storage.kv.get<number>(`approval_at:${approvalId}`) ??
+              this.thread.approval(approvalId)?.asked_at ??
               metaOf(message).at ??
               Date.now(),
           })
@@ -966,25 +1063,6 @@ export class BotAgent extends Think<Env, BotState> {
       cards.push(scriptCard(approval))
     }
     return cards
-  }
-
-  /**
-   * Approvals answered in the chat go through Think's own socket handler,
-   * which nothing here hears about. Wrap it so the Desk closes those cards
-   * too, instead of waiting for the continuation to finish.
-   */
-  private watchChatApprovals() {
-    const think = this as unknown as {
-      _applyToolApproval(toolCallId: string, approved: boolean): Promise<void>
-      __deskWatched?: true
-    }
-    if (think.__deskWatched) return
-    think.__deskWatched = true
-    const apply = think._applyToolApproval.bind(this)
-    think._applyToolApproval = async (toolCallId, approved) => {
-      await apply(toolCallId, approved)
-      this.syncDesk()
-    }
   }
 
   /** Someone has this bot's chat open right now. */
@@ -1007,8 +1085,6 @@ export class BotAgent extends Think<Env, BotState> {
   // ── Lifecycle ───────────────────────────────────────────────────────
 
   async onStart() {
-    this.windowClientTranscript()
-    this.watchChatApprovals()
     this.sql`CREATE TABLE IF NOT EXISTS activity (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       at INTEGER NOT NULL,
@@ -1131,8 +1207,8 @@ export class BotAgent extends Think<Env, BotState> {
         skills: this.state.skills ?? [],
         apps: this.apps.list(),
       })
-      await this.internal_reconcileScheduledTasks()
     }
+    await this.syncCheckInSchedule()
     // Bots created before a rule class existed get its default.
     if (
       (Object.keys(DEFAULT_RULES) as ActionClass[]).some(
@@ -1162,6 +1238,13 @@ export class BotAgent extends Think<Env, BotState> {
     this
       .sql`UPDATE script_runs SET status = 'detached' WHERE status = 'running'`
     if (this.openScripts().length) await this.ensureScriptPoll(1)
+    // The chat: Pi's transcript, then a run this isolate did not see end.
+    try {
+      await this.thread.open()
+      await this.recoverRunEnd()
+    } catch (err) {
+      console.error("Opening the thread failed", err)
+    }
     // The hub may still hold a status from before the restart, and bots
     // from before the directory listed jobs never reported theirs. A bot the
     // hub does not know yet (mid-create) is ignored there.
@@ -1189,13 +1272,7 @@ export class BotAgent extends Think<Env, BotState> {
         .then((hub) => hub.sharedMemory())
         .catch(() => "")
     )
-    await this.addMessages([
-      {
-        id: crypto.randomUUID(),
-        role: "assistant",
-        parts: [{ type: "text", text: greeting }],
-      },
-    ])
+    await this.writeNotice(greeting)
     await this.report({ preview: greeting })
     // Browser sessions that outlive their idle window are reclaimed here.
     await this.scheduleEvery(30 * 60, "sweepBrowser")
@@ -1217,7 +1294,7 @@ export class BotAgent extends Think<Env, BotState> {
       enabled: false,
       timezone: seed.timezone ?? "America/Los_Angeles",
     })
-    await this.addMessages(seed.messages)
+    await this.seedMessages(seed.messages)
     for (const item of seed.openItems) {
       this.sql`INSERT INTO open_items
         (id, title, note, source_url, created_at, updated_at, check_after, status)
@@ -1229,24 +1306,30 @@ export class BotAgent extends Think<Env, BotState> {
 
   // ── Working on its own ──────────────────────────────────────────────
 
-  override getDefaultTimezone() {
-    return this.state?.proactive?.timezone || "UTC"
+  /**
+   * The check-in loop: one interval schedule, kept in step with the
+   * proactive settings (on, how often).
+   */
+  private async syncCheckInSchedule() {
+    const p = this.state?.proactive
+    const every = p?.enabled ? Math.max(1, p.everyHours) * 3600 : 0
+    const current = this.getSchedules().filter(
+      (s) => s.callback === "checkInTick"
+    )
+    const want = every > 0
+    const same =
+      current.length === 1 &&
+      (current[0] as { intervalSeconds?: number }).intervalSeconds === every
+    if (want && same) return
+    for (const schedule of current) await this.cancelSchedule(schedule.id)
+    if (want) await this.scheduleEvery(every, "checkInTick")
   }
 
-  /** The check-in loop. Re-read after settings change (reconcile). */
-  override getScheduledTasks(): ThinkScheduledTasks {
-    const p = this.state?.proactive
-    if (!p?.enabled) return {}
-    return {
-      "check-in": {
-        // Think rejects "every 1 hours": the unit must agree with the count.
-        schedule:
-          `every ${p.everyHours} ${p.everyHours === 1 ? "hour" : "hours"}` as ThinkIntervalSchedule,
-        handler: async ({ idempotencyKey }) => {
-          await this.checkIn({ key: idempotencyKey })
-        },
-      },
-    }
+  /** Schedule callback: a check-in is due. */
+  async checkInTick() {
+    // One key per slot, so a retried alarm starts one turn.
+    const every = Math.max(1, this.state.proactive.everyHours) * 3600_000
+    await this.checkIn({ key: `check-in:${Math.floor(Date.now() / every)}` })
   }
 
   private proactiveToday() {
@@ -1357,82 +1440,114 @@ export class BotAgent extends Think<Env, BotState> {
 
   /** The account's model choice, as of this bot's latest turn. */
   #models?: ModelSettings
-
-  override getModel() {
-    return this.modelFor(false)
-  }
+  /** The model the current turn runs on, and whether it is the fallback. */
+  #turnModel = { id: "", fallback: false }
+  /** This turn's context for the prompt, built by prepareTurn. */
+  #turnContext = ""
+  /** The ready apps this turn, for the first-look prompt. */
+  #readyApps: string[] = []
 
   /**
    * Background turns (routines, check-ins, email) can run on a cheaper model
    * than chat, so a strong interactive model does not run up the bill on
    * every scheduled check.
    */
-  private turnModel() {
-    return this.modelFor(this.isBackgroundTurn())
+  private modelId(background: boolean) {
+    return pickModel(this.env, this.#models, this.state.model, background)
   }
 
-  private modelFor(background: boolean) {
-    const id = pickModel(this.env, this.#models, this.state.model, background)
-    return languageModel(this.env, id, {
-      settings: this.#models,
-      // Shown on each AI Gateway log entry.
-      metadata: {
-        bot: this.state.name,
-        botId: this.botId,
-        turn: background ? "background" : "chat",
-      },
+  /** Point Pi's provider at this turn, for the gateway log's metadata. */
+  private useProvider(background: boolean) {
+    this.#ai = piAI(this.env, {
+      bot: this.state.name,
+      botId: this.botId,
+      turn: background ? "background" : "chat",
     })
+    this.#piModels.setProvider(this.#ai.provider)
+  }
+
+  /** Run the session on `id` from its next request. */
+  private async useModel(id: string, fallback = false) {
+    if (this.#turnModel.id === id && this.#turnModel.fallback === fallback) {
+      return
+    }
+    this.#turnModel = { id, fallback }
+    await this.harness.session().setModel(this.#ai(id))
   }
 
   /** What the user installed, then what this bot learned (first name wins). */
-  override getSkills() {
+  private skillSources() {
     return [
+      installedSkillSource(() => this.hub(), this.botId),
       learnedSkillSource(
         () => this.state.skills ?? [],
         (path) => this.workspace.fs.readFile(path, "utf8").catch(() => null)
       ),
-      installedSkillSource(() => this.hub(), this.botId),
     ]
   }
 
-  override configureContext(): ContextConfig[] {
-    return [
-      { label: "soul", provider: { get: async () => SOUL } },
-      {
-        label: "memory",
-        description:
-          "Durable facts about the user: preferences, people, how they want work done, things to ignore.",
-        maxTokens: 2000,
-      },
-    ]
+  /** The memory block: the bot's durable facts about the user. */
+  private memory(): string {
+    return this.ctx.storage.kv.get<string>("memory") ?? ""
+  }
+
+  private writeMemory(content: string) {
+    this.ctx.storage.kv.put("memory", content)
   }
 
   /**
-   * Think freezes the rendered system prompt per bot, so edits to SOUL would
-   * never reach existing bots. Rebuild it once whenever SOUL changes.
+   * Pi's extensions that do not change between turns: the bot's own tools
+   * and prompt, the permission gate, and the turn hooks. App tools and
+   * skills get their own extensions, replaced before each turn; empty
+   * placeholders keep the order stable (prompt sections and tools render
+   * in extension order, and a moved tool list costs the prompt cache).
    */
-  private async refreshSoulIfChanged(): Promise<string | null> {
-    let hash = 0
-    for (let i = 0; i < SOUL.length; i++) {
-      hash = (Math.imul(31, hash) + SOUL.charCodeAt(i)) | 0
-    }
-    const fingerprint = `${SOUL.length}:${hash}`
-    if (this.ctx.storage.kv.get<string>("soul_fingerprint") === fingerprint) {
-      return null
-    }
-    try {
-      const system = await this.context.refreshSystemPrompt()
-      this.ctx.storage.kv.put("soul_fingerprint", fingerprint)
-      return system
-    } catch (err) {
-      console.error("Refreshing the system prompt failed", err)
-      return null
-    }
+  private installCore() {
+    this.registry.install({
+      name: "bot",
+      sections: [
+        { key: "soul", tag: false, render: () => SOUL },
+        {
+          key: "memory",
+          tag: false,
+          render: () =>
+            `MEMORY: durable facts about the user (preferences, people, how they want work done, things to ignore). Yours to keep with remember and set_context.\n${this.memory() || "(empty)"}`,
+        },
+        { key: "turn", tag: false, render: () => this.turnPrompt() },
+      ],
+      tools: this.adapt(this.coreTools()),
+    })
+    this.registry.install({ name: "apps", tools: [] })
+    this.registry.install({ name: "agents.skills" })
+    this.registry.install(permissionsExtension(this.gateHost()))
+    this.registry.install(this.turnHooks())
   }
 
-  override async beforeTurn(ctx: TurnContext): Promise<TurnConfig> {
-    await this.setStatus("thinking")
-    const system = (await this.refreshSoulIfChanged()) ?? ctx.system
+  /** AI SDK tools as Pi's. */
+  private adapt(tools: ToolSet): ToolRegistration[] {
+    return adaptTools(tools, {
+      replaySafe: (name) =>
+        READ_ONLY_TOOLS.has(name) || this.#readOnlyAppTools.has(name),
+      // One shell session: running two at once mixes their output.
+      sequential: (name) => name === "exec",
+    })
+  }
+
+  /** The per-turn part of the prompt, rendered before each request. */
+  private turnPrompt() {
+    const firstLook = this.firstLookActive()
+      ? `\n\n${firstLookPrompt(this.#readyApps)}`
+      : ""
+    return `${this.#turnContext}${firstLook}`
+  }
+
+  /**
+   * Before a turn: what the bot needs to know about the user's other bots,
+   * apps and shared memory, their connections' tools, and its skills.
+   * Runs when an input is submitted, so a queued one uses what was fresh
+   * when it came in.
+   */
+  private async prepareTurn(background: boolean) {
     let others: Awaited<ReturnType<UserHub["listBots"]>> = []
     let catalog: AppCatalog = { apps: [], tools: [] }
     let sharedMemory = ""
@@ -1446,9 +1561,6 @@ export class BotAgent extends Think<Env, BotState> {
             .then((bots) => bots.filter((b) => b.id !== this.botId)),
           hub.appCatalog(),
           hub.appOrigin(),
-          // In the per-turn context rather than a context block: it is fresh
-          // every turn, and a block's "remind" message breaks approval
-          // continuations (it lands after the approval response).
           hub.sharedMemory(),
           hub.modelSettings(),
         ])
@@ -1457,11 +1569,7 @@ export class BotAgent extends Think<Env, BotState> {
     } catch (err) {
       console.error("Loading bots or apps failed", err)
     }
-    this.#turnStartedAt = Date.now()
-    this.#turnActive = true
-    this.#lastActivity = Date.now()
-    this.#loopGuard.reset()
-    this.#budget.start(Date.now())
+    this.#reviewModel = this.modelId(true)
     this.#appTools = this.buildAppTools(catalog)
     this.#appToolNames = new Set([
       ...Object.keys(this.#appTools),
@@ -1473,6 +1581,9 @@ export class BotAgent extends Think<Env, BotState> {
         .filter((t) => t.readOnly)
         .map((t) => appToolName(t.connectionId, t.name))
     )
+    this.#readyApps = catalog.apps
+      .filter((a) => a.status === "ready")
+      .map((a) => a.name)
     const context = turnContext(this.state, others, catalog.apps, {
       openItems: this.openItems(),
       delegations: this.openDelegations().map((d) => ({
@@ -1493,41 +1604,84 @@ export class BotAgent extends Think<Env, BotState> {
     // Reactions since the last turn, read once.
     const reactions = reactionsNote(this.unseenReactions())
     this.ctx.storage.kv.delete("reactions_unseen")
-    const firstLook = this.firstLookActive()
-      ? `\n\n${firstLookPrompt(
-          catalog.apps.filter((a) => a.status === "ready").map((a) => a.name)
-        )}`
-      : ""
+    this.#turnContext = `${context}${reactions ? `\n\n${reactions}` : ""}`
+    this.registry.install({ name: "apps", tools: this.adapt(this.#appTools) })
+    try {
+      this.registry.install(await piSkills(this.skillSources()))
+    } catch (err) {
+      console.error("Loading skills failed", err)
+    }
+    this.useProvider(background)
+  }
+
+  /**
+   * Pi's hooks for the turn itself: what the model sees of the history,
+   * the pacing of a watched turn, the activity log, and ending a turn on a
+   * finished surface.
+   */
+  private turnHooks(): Extension {
     return {
-      model: this.turnModel(),
-      instructions: `${system}\n\n${context}${firstLook}${reactions ? `\n\n${reactions}` : ""}`,
-      messages: withSentTimes(
-        ctx.messages,
-        this.messages.filter((m) => m.role === "user").map((m) => metaOf(m).at),
-        this.state.proactive.timezone,
-        this.messages
-          .filter((m) => m.role === "user")
-          .map((m) => {
-            const meta = metaOf(m)
-            const notes = [
-              meta.pick ? pickNote(meta.pick) : undefined,
-              replyNote(meta.replyTo),
-            ].filter(Boolean)
-            return notes.length ? notes.join("\n") : undefined
-          })
-      ),
-      tools: this.#appTools,
-      // With the user here, a finished surface is the reply: end the turn
-      // there rather than let the model talk on under it. Background turns
-      // still need their closing NO_UPDATE or note.
-      ...(this.isBackgroundTurn()
-        ? {}
-        : {
-            stopWhen: ({ steps }: { steps: StepResult<ToolSet>[] }) =>
-              surfaceEndsStep(steps.at(-1)),
-          }),
+      name: "bot-turn",
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: ({ messages }) => {
+            const shaped = shapeToolResults(messages) ?? [...messages]
+            const users = this.messages.filter((m) => m.role === "user")
+            const dated = withSentTimes(
+              shaped,
+              users.map((m) => metaOf(m).at),
+              this.state.proactive.timezone,
+              users.map((m) => {
+                const meta = metaOf(m)
+                const notes = [
+                  meta.pick ? pickNote(meta.pick) : undefined,
+                  replyNote(meta.replyTo),
+                ].filter(Boolean)
+                return notes.length ? notes.join("\n") : undefined
+              })
+            )
+            const nudge = this.paceStep()
+            if (nudge) {
+              if (nudge.kind === "stop") this.#toolsOff = true
+              dated.push({
+                role: "user",
+                content: nudge.note,
+                timestamp: Date.now(),
+              })
+            }
+            return { messages: dated }
+          },
+          afterResponse: (message) => {
+            if (
+              message.content.some((p) => p.type === "text" && p.text.trim())
+            ) {
+              this.#budget.spoke(Date.now())
+            }
+          },
+        }),
+        hook(ToolTask, {
+          afterTool: (call, result) => {
+            this.logActivity(call, result)
+            // With the user here, a finished surface is the reply: end the
+            // turn there rather than let the model talk on under it.
+            if (
+              (call.name === "show_surface" ||
+                call.name === "update_surface") &&
+              !result.isError &&
+              !this.isBackgroundTurn() &&
+              surfaceDone(result.details)
+            ) {
+              return { ...result, control: { ...result.control, terminate: true } }
+            }
+            return result
+          },
+        }),
+      ],
     }
   }
+
+  /** Hard stop of a watched turn: tools are off until it ends. */
+  #toolsOff = false
 
   // ── Tools ───────────────────────────────────────────────────────────
 
@@ -1613,7 +1767,8 @@ export class BotAgent extends Think<Env, BotState> {
     ) {
       return "allow"
     }
-    return policy === "ask" ? "block" : "allow"
+    // "auto" stays: the reviewer blocks what it would have asked about.
+    return policy === "ask" ? "block" : policy
   }
 
   /** Wrap the hub's catalog as AI SDK tools that call back through the hub. */
@@ -1833,13 +1988,15 @@ export class BotAgent extends Think<Env, BotState> {
     return tools
   }
 
-  override getTools(): ToolSet {
+  /** The bot's own tools. App tools and skills come per turn. */
+  private coreTools(): ToolSet {
     const tools: ToolSet = {
       ...createAITools({
         workspace: this.workspace,
         // Shell only: scripts go through run_js, which tracks each run so
         // its result outlives the turn.
         exec: {
+          backends: {
           shell: {
             description:
               "just-bash in a Dynamic Worker. Starts instantly and has internet access. Has cat, ls, grep, sed, awk, jq, sort, head, tail, find, curl and git. Use curl for public APIs and plain HTTP. Cannot run npm, node, python or other binaries. Try this first.",
@@ -1850,16 +2007,17 @@ export class BotAgent extends Think<Env, BotState> {
                 "Debian Linux with node 22, npm, npx, python3, pip, git, curl and jq. Use it only when shell cannot do the job: installing packages, running node or python, builds and tests. The first command takes up to a minute while it boots; it stays up for 10 minutes after the last one. Same /workspace files as shell.",
             },
           }),
+          },
         },
       }),
       ...this.scriptTools(),
       ...this.browser.tools,
       ...this.webTools(),
       ...this.shopTools(),
-      // No app tools here: beforeTurn adds them, and Think appends them
-      // after these. Listing last turn's here too moved them around between
-      // turns, and a changed tool list makes the model re-read the whole
-      // history uncached.
+      // No app tools here: they are their own extension, after these, so a
+      // change in the user's connections does not move the bot's tools (a
+      // changed tool list makes the model re-read the whole history
+      // uncached).
       ...this.botTools(),
     }
 
@@ -1877,7 +2035,8 @@ export class BotAgent extends Think<Env, BotState> {
           const lane = execLane(input)
           const result = this.#exec.run(lane, async () => {
             try {
-              return await run(input, options)
+              // exec streams its progress; the queue needs the result.
+              return await finalResult(run(input, options))
             } finally {
               // Measured from the last command; without it the container
               // runs until the bot's Durable Object goes idle.
@@ -1916,7 +2075,7 @@ export class BotAgent extends Think<Env, BotState> {
       tools.browser_execute = {
         ...browse,
         execute: async (input, options) => {
-          const output = await run(input, options)
+          const output = await finalResult(run(input, options))
           const id = (options as { toolCallId?: string } | undefined)
             ?.toolCallId
           if (id) await this.captureFrame(id)
@@ -1924,16 +2083,8 @@ export class BotAgent extends Think<Env, BotState> {
         },
       }
     }
-    // Apply the user's rules: "ask" pauses the call for an approval card.
-    // "block" is enforced in beforeToolCall.
-    for (const [name, def] of Object.entries(tools)) {
-      if (def.needsApproval !== undefined) continue
-      if (!TOOL_CLASS[name]) continue
-      tools[name] = {
-        ...def,
-        needsApproval: async () => this.decide(name) === "ask",
-      }
-    }
+    // The user's rules ("ask", "auto", "block") are the permission gate's:
+    // see gateHost().
     return tools
   }
 
@@ -2292,13 +2443,28 @@ export class BotAgent extends Think<Env, BotState> {
           "Save one durable fact to your memory: a preference, a person, a correction, how the user wants something done. One short, plain fact with no pronouns for the user (e.g. 'Wants names of 8 letters or fewer'). Skips facts you already have. Use set_context instead to rewrite or remove lines.",
         inputSchema: z.object({ fact: z.string().max(300) }),
         execute: async ({ fact }) => {
-          const current = this.session.getContextBlock("memory")?.content ?? ""
-          const result = appendFact(current, fact)
+          const result = appendFact(this.memory(), fact)
           if ("duplicate" in result)
             return { saved: false, reason: "Already in memory." }
           if ("error" in result) return { saved: false, error: result.error }
-          await this.session.replaceContextBlock("memory", result.content)
+          this.writeMemory(result.content)
           this.logMemory("bot", result.content)
+          return { saved: true }
+        },
+      }),
+
+      set_context: tool({
+        description:
+          "Rewrite your MEMORY block as a whole: to fix or remove facts that are no longer true, or tidy it. Pass the complete new text; anything left out is gone. To add one fact, use remember instead.",
+        inputSchema: z.object({
+          content: z
+            .string()
+            .max(MAX_MEMORY_CHARS)
+            .describe("The whole new memory block, one fact per line"),
+        }),
+        execute: async ({ content }) => {
+          this.writeMemory(content.trim())
+          this.logMemory("bot", content.trim())
           return { saved: true }
         },
       }),
@@ -2320,37 +2486,13 @@ export class BotAgent extends Think<Env, BotState> {
           query: z.string().min(2).describe("Words to look for"),
         }),
         execute: async ({ query }) => {
-          // The index matches the query as one exact phrase. When that
-          // misses, fall back to its words and rank messages by how many hit.
-          let hits = await this.session.search(query, { limit: 5 })
-          if (hits.length === 0) {
-            const words = [
-              ...new Set(query.toLowerCase().split(/[^\p{L}\p{N}@.]+/u)),
-            ].filter((w) => w.length > 2)
-            const seen = new Map<
-              string,
-              { hit: (typeof hits)[number]; n: number }
-            >()
-            for (const word of words.slice(0, 6)) {
-              for (const hit of await this.session.search(word, {
-                limit: 10,
-              })) {
-                const entry = seen.get(hit.id)
-                if (entry) entry.n++
-                else seen.set(hit.id, { hit, n: 1 })
-              }
-            }
-            hits = [...seen.values()]
-              .sort((a, b) => b.n - a.n)
-              .slice(0, 5)
-              .map((e) => e.hit)
-          }
+          const hits = this.searchHistory(query, 5)
           return {
             matches: hits.map((hit) => ({
               id: hit.id,
               role: hit.role,
-              at: hit.createdAt,
-              text: clip(hit.content.replace(/\s+/g, " "), 400),
+              at: metaOf(hit).at,
+              text: clip(textOf(hit), 400),
             })),
             note: hits.length
               ? "Snippets only. Use read_history for the surrounding messages and any later correction."
@@ -2373,7 +2515,7 @@ export class BotAgent extends Think<Env, BotState> {
             .describe("Messages before and after, default 2"),
         }),
         execute: async ({ id, around = 2 }) => {
-          const history = await this.session.getHistory()
+          const history = this.messages
           const index = history.findIndex((m) => m.id === id)
           if (index === -1) return { error: "No message with that id." }
           return {
@@ -4235,7 +4377,7 @@ export class BotAgent extends Think<Env, BotState> {
   }
 
   /**
-   * `ws:apps` for scripts: the user's connected-app tools under the same
+   * `codemode:apps` for scripts: the user's connected-app tools under the same
    * rules as when the bot calls them directly. One the rules ask about
    * pauses the script, durably, until the user answers (scriptWaiting).
    */
@@ -4289,7 +4431,7 @@ export class BotAgent extends Think<Env, BotState> {
     })
     return Object.assign(factory, {
       description: [
-        "- `ws:apps`: the user's connected apps (the same tools you have as tool_c… tools). `list()` returns `[{ name, app, description, readOnly }]`. `describe(name)` returns one tool's `{ name, app, description, readOnly, inputSchema }`, where inputSchema is the JSON Schema for its arguments: check it before building arguments, inside the script.",
+        "- `codemode:apps`: the user's connected apps (the same tools you have as tool_c… tools). `list()` returns `[{ name, app, description, readOnly }]`. `describe(name)` returns one tool's `{ name, app, description, readOnly, inputSchema }`, where inputSchema is the JSON Schema for its arguments: check it before building arguments, inside the script.",
         "  `read(name, args)` calls a readOnly tool; `call(name, args)` calls any tool. Both return the tool's result and throw if it fails, if the user's rules block it, or if the user rejects it.",
         "  A call the user's rules ask about pauses the script until they answer, so batch the work into one script rather than one per item.",
       ].join("\n"),
@@ -4375,7 +4517,9 @@ export class BotAgent extends Think<Env, BotState> {
 
   /** decide() for an app call from a script, which has no tool name of its own. */
   private scriptAppPolicy(readOnly: boolean, watch = false): RulePolicy {
-    const policy = this.state.rules.apps
+    // Scripts have no reviewer: auto mode asks, as "Ask first" does.
+    const rule = this.state.rules.apps
+    const policy: RulePolicy = rule === "auto" ? "ask" : rule
     // A routine's watch runs with nobody there, like a background turn.
     if (policy === "block" || (!watch && !this.isBackgroundTurn()))
       return policy
@@ -4622,7 +4766,7 @@ export class BotAgent extends Think<Env, BotState> {
     const approvals = await this.syncScriptApprovals()
     const approval = approvals.find((a) => a.callId === call.callId)
     // In a turn, the bot tells the user itself.
-    if (approval && !this.#turnActive) {
+    if (approval && !this.thread.working) {
       void this.notify(
         `Waiting for your OK: ${approval.app} (${approval.tool})`
       )
@@ -4768,106 +4912,80 @@ export class BotAgent extends Think<Env, BotState> {
   }
 
   /** Keep long turns inside the context window (see shapeToolResults). */
-  override beforeStep(ctx: PrepareStepContext): StepConfig | void {
-    const shaped = shapeToolResults(ctx.messages)
-    const nudge = this.paceStep(ctx)
-    if (!shaped && !nudge) return
-    const messages = [...(shaped ?? ctx.messages)]
-    if (nudge) {
-      messages.push({ role: "user", content: nudge.note })
-    }
-    // Think's StepConfig is an Omit over a union, which drops `messages`
-    // from the type; the AI SDK accepts it (and carries it forward).
-    return {
-      messages,
-      ...(nudge?.kind === "stop" ? { toolChoice: "none" } : {}),
-    } as StepConfig
-  }
-
   /**
    * Turns someone is waiting on get a budget: a word within a minute, an
    * answer within a few. Background work, tasks from other bots and
    * pipelines report when done and are not paced.
    */
-  private paceStep(ctx: PrepareStepContext) {
+  private paceStep() {
     if (this.isBackgroundTurn() || this.currentTask()) return null
-    const now = Date.now()
-    const last = ctx.steps.at(-1)
-    if (last?.text.trim()) this.#budget.spoke(now)
-    return this.#budget.check(now)
+    return this.#budget.check(Date.now())
+  }
+
+  /** The permission gate's side of the bot: see ./pi/permissions. */
+  private gateHost(): GateHost {
+    return {
+      decide: (call, api) => this.decideCall(call, api),
+      asked: (call, taskId, reason) => this.approvalAsked(call, taskId, reason),
+      answered: (callId, approved) => this.approvalAnswered(callId, approved),
+      passed: (call) => {
+        this.#lastActivity = Date.now()
+        this.#callStarts.set(call.id, Date.now())
+        if (call.name !== "set_name" && call.name !== "set_context") {
+          void this.setStatus("working")
+        }
+      },
+    }
+  }
+
+  /** The tool's description, for the auto-mode reviewer. */
+  private toolDescription(name: string) {
+    const tool = this.registry
+      .snapshot()
+      .tools()
+      .find((t) => t.tool.name === name)?.tool
+    return tool?.description ?? ""
   }
 
   /**
-   * A tool call cut off by an eviction or crash. Think records it as failed,
-   * but for anything with side effects "failed" is a guess: the send or
-   * write may have gone through. Say so, so the model checks before it
-   * repeats the action.
+   * One call, against the user's rules and the turn's situation. In this
+   * order, as Claude Code's auto mode does: hard stops (tools off, loop
+   * guard), then the user's rule for the class of action, then auto mode's
+   * reviewer for the calls a rule left to it.
    */
-  protected override repairInterruptedToolPart(
-    part: UIMessage["parts"][number]
-  ): UIMessage["parts"][number] {
-    const record = part as { type: string; toolName?: string }
-    const name =
-      record.type === "dynamic-tool"
-        ? (record.toolName ?? "")
-        : record.type.replace(/^tool-/, "")
-    const safe = READ_ONLY_TOOLS.has(name) || this.#readOnlyAppTools.has(name)
-    // A card the user moved past by sending a new message. Nothing ran.
-    if ((part as { state?: string }).state === "approval-requested") {
-      return {
-        ...part,
-        state: "output-error",
-        errorText:
-          name === "ask_user"
-            ? "The user did not pick an option. They replied in the chat instead: their newest message is the answer."
-            : "Not done: the user sent a new message instead of approving this. If it still matters, ask again.",
-      } as UIMessage["parts"][number]
-    }
-    return {
-      ...part,
-      state: "output-error",
-      errorText: safe
-        ? "This call was interrupted before it returned. It only reads, so it is safe to run again."
-        : "This call was interrupted before a result was recorded, so it may or may not have taken effect. Check the destination (the app, page, file or bot) before doing it again, and never repeat it blindly.",
-    } as UIMessage["parts"][number]
-  }
-
-  override beforeToolCall(ctx: ToolCallContext): ToolCallDecision | void {
+  private async decideCall(call: ToolHookCall, api: HookApi): Promise<Verdict> {
     this.#lastActivity = Date.now()
-    // The user edited this message on its draft card before approving it.
-    const editKey = `draft:${ctx.toolCallId}`
-    const edits =
-      this.ctx.storage.kv.get<Partial<Record<DraftField["key"], string>>>(
-        editKey
-      )
-    let edited: Record<string, unknown> | undefined
-    if (edits) {
-      this.ctx.storage.kv.delete(editKey)
-      edited = applyDraftEdits(
-        ctx.toolName,
-        (ctx.input ?? {}) as Record<string, unknown>,
-        edits
-      )
+    const name = call.name
+    const input = call.arguments as Record<string, unknown>
+    if (this.#toolsOff) {
+      return {
+        kind: "block",
+        reason:
+          "Tools are off for the rest of this turn. Reply now with what you have.",
+      }
     }
     // Waiting on a job repeats the same call by design.
     const looping =
-      ctx.toolName === "shell_job"
-        ? null
-        : this.#loopGuard.check(ctx.toolName, ctx.input)
-    if (looping) return { action: "block", reason: looping }
+      name === "shell_job" ? null : this.#loopGuard.check(name, input)
+    if (looping) return { kind: "block", reason: looping }
+    // Cards the tool itself raises (ask_user, request_secret, a hand-off,
+    // connect_app, destructive operations): the card is the point.
+    const own = await this.ownApproval(name, input)
+    if (own) return { kind: "ask" }
     const readOnlySecretCall =
-      ctx.toolName === "secret_request" &&
-      ((ctx.input as { method?: string } | undefined)?.method ?? "GET") ===
-        "GET"
+      name === "secret_request" &&
+      String(input.method ?? "GET").toUpperCase() === "GET"
     const ruled =
-      ctx.toolName === "app_tool_call"
-        ? String((ctx.input as { tool?: string } | undefined)?.tool ?? "")
-        : ctx.toolName
-    if (ctx.toolName === "app_tools_search") {
-      // Searching the catalog touches nothing.
-    } else if (!readOnlySecretCall && this.decide(ruled) === "block") {
+      name === "app_tool_call" ? String(input.tool ?? "") : name
+    // Searching the catalog touches nothing.
+    if (name === "app_tools_search" || readOnlySecretCall) {
+      return { kind: "allow" }
+    }
+    const policy = this.decide(ruled)
+    if (policy === "allow") return { kind: "allow" }
+    if (policy === "block") {
       return {
-        action: "block",
+        kind: "block",
         reason:
           this.policyFor(ruled) === "block"
             ? "The user has blocked this kind of action for you. Tell them what you wanted to do instead of retrying."
@@ -4876,21 +4994,120 @@ export class BotAgent extends Think<Env, BotState> {
               : "This is background work and this action needs the user's approval, which they cannot give right now. Do not retry. If it matters, tell them what you would do.",
       }
     }
-    if (ctx.toolName !== "set_name" && ctx.toolName !== "set_context") {
-      void this.setStatus("working")
-    }
-    if (edited) return { action: "allow", input: edited }
+    if (policy === "ask") return { kind: "ask" }
+    return this.autoReview(call, ruled, api)
   }
 
-  override afterToolCall(ctx: ToolCallResultContext) {
-    this.#lastActivity = Date.now()
-    if (ctx.toolName === "set_context" && ctx.success) {
-      this.logMemory(
-        "bot",
-        this.session.getContextBlock("memory")?.content ?? ""
-      )
+  /** The tool's own needsApproval, from its AI SDK definition. */
+  private async ownApproval(name: string, input: Record<string, unknown>) {
+    const tool = this.registry
+      .snapshot()
+      .tools()
+      .find((t) => t.tool.name === name)?.tool
+    if (!tool) return false
+    const rule = approvalOf(tool)
+    if (typeof rule === "function") {
+      try {
+        return Boolean(await rule(input))
+      } catch {
+        return true
+      }
     }
-    const input = (ctx.input ?? {}) as Record<string, unknown>
+    return rule === true
+  }
+
+  /**
+   * Auto mode: a reviewer model reads what the user asked for and the
+   * calls so far, then lets this one through or stops it. A person in the
+   * chat gets a card with the reviewer's reason instead of a silent block;
+   * unattended work is blocked, and after AUTO_MAX_BLOCKS of those in a row
+   * the bot is told to stop and report rather than look for a way around.
+   */
+  private async autoReview(
+    call: ToolHookCall,
+    ruled: string,
+    api: HookApi
+  ): Promise<Verdict> {
+    const background = this.isBackgroundTurn()
+    const stopped = autoStopped(background, this.#autoBlocks)
+    if (stopped) return stopped
+    const entries = await recentEntries(api, BACKGROUND_CONTEXT)
+    const model = this.#ai(this.#reviewModel ?? this.modelId(true)) as Model<Api>
+    const review = await reviewAction(
+      this.#ai,
+      model,
+      {
+        bot: `${this.state.name}${this.state.role ? ` (${this.state.role})` : ""}`,
+        tool: { name: ruled, description: this.toolDescription(call.name) },
+        arguments: call.arguments,
+        actionClass: this.actionClassOf(ruled) ?? "other",
+        background,
+      },
+      reviewTranscript(entries)
+    )
+    const next = autoVerdict(review, background, this.#autoBlocks)
+    this.#autoBlocks = next.blocksInRow
+    return next.verdict
+  }
+
+  /** The rule class a tool falls under, if any. */
+  private actionClassOf(toolName: string): ActionClass | undefined {
+    return this.#appToolNames.has(toolName) ? "apps" : TOOL_CLASS[toolName]
+  }
+
+  /** A call parked on its card: record it, tell the user, update the Desk. */
+  private approvalAsked(
+    call: ToolHookCall,
+    taskId: TaskId,
+    reason: string | undefined
+  ) {
+    const recorded = this.thread.ask({
+      call_id: call.id,
+      task_id: taskId,
+      tool: call.name,
+      input: JSON.stringify(call.arguments ?? {}),
+      trigger_id: this.thread.lastInput()?.id ?? null,
+      reply_id: this.thread.currentReplyId(),
+      asked_at: Date.now(),
+      reason: reason ?? null,
+    })
+    if (recorded) this.queueWaiting()
+  }
+
+  /** The card was answered. Approved calls run with the user's edits. */
+  private approvalAnswered(callId: string, approved: boolean) {
+    // Time spent waiting on the user is not work.
+    this.#turnStartedAt = Date.now()
+    const row = this.thread.approval(callId)
+    if (row?.status === "pending") {
+      this.thread.settle(callId, approved ? "approved" : "expired")
+    }
+    this.syncDesk()
+    const editKey = `draft:${callId}`
+    const edits =
+      this.ctx.storage.kv.get<Partial<Record<DraftField["key"], string>>>(
+        editKey
+      )
+    if (!approved || !edits || !row) return undefined
+    this.ctx.storage.kv.delete(editKey)
+    let input: Record<string, unknown> = {}
+    try {
+      input = JSON.parse(row.input) as Record<string, unknown>
+    } catch {
+      // Edits over nothing still apply.
+    }
+    return {
+      arguments: applyDraftEdits(row.tool, input, edits) as never,
+    }
+  }
+
+  /** One activity row per finished call, for the Activity panel. */
+  private logActivity(
+    call: ToolHookCall,
+    result: { isError?: boolean; details?: unknown; output?: unknown }
+  ) {
+    this.#lastActivity = Date.now()
+    const input = (call.arguments ?? {}) as Record<string, unknown>
     const summary = clip(
       String(
         input.command ??
@@ -4904,17 +5121,22 @@ export class BotAgent extends Think<Env, BotState> {
       ).replace(/\s+/g, " "),
       200
     )
-    const result = ctx.success ? ctx.output : ctx.error
+    const value = result.details ?? result.output
     const detail = clip(
-      typeof result === "string" ? result : JSON.stringify(result ?? null),
+      typeof value === "string" ? value : JSON.stringify(value ?? null),
       4000
     )
+    const started = this.#callStarts.get(call.id) ?? Date.now()
+    this.#callStarts.delete(call.id)
     this.sql`INSERT INTO activity (at, tool, summary, detail, ok, duration_ms)
-      VALUES (${Date.now()}, ${ctx.toolName}, ${summary}, ${detail},
-              ${ctx.success ? 1 : 0}, ${Math.round(ctx.durationMs)})`
+      VALUES (${Date.now()}, ${call.name}, ${summary}, ${detail},
+              ${result.isError ? 0 : 1}, ${Date.now() - started})`
     this
       .sql`DELETE FROM activity WHERE id <= (SELECT MAX(id) FROM activity) - 500`
   }
+
+  /** When each call passed the gate, for the activity log's durations. */
+  #callStarts = new Map<string, number>()
 
   /** The user-role message that started the turn `message` answers. */
   private triggerOf(message: UIMessage): UIMessage | undefined {
@@ -4927,9 +5149,106 @@ export class BotAgent extends Think<Env, BotState> {
     return undefined
   }
 
-  override async onChatResponse(result: ChatResponseResult) {
-    this.#turnActive = false
-    void this.applyHeldApprovals()
+  /** Pi started a run: a turn is under way. */
+  private runStarted() {
+    const now = Date.now()
+    this.#turnStartedAt = now
+    this.#lastActivity = now
+    this.#loopGuard.reset()
+    this.#budget.start(now)
+    this.#autoBlocks = 0
+    this.#toolsOff = false
+    void this.setStatus("thinking")
+  }
+
+  /**
+   * Pi ended a run. A model failure on a third-party model is tried once
+   * more on the fallback model; anything else is the turn's end, handled
+   * once per input (a restart can see the same end again).
+   */
+  private async runEnded(end: RunEnd) {
+    const failure = end.failure
+    if (failure?.reason === "model_error" && !this.#turnModel.fallback) {
+      const fallback = fallbackFor(this.env, this.#models, this.#turnModel.id)
+      if (fallback) {
+        try {
+          await this.useModel(fallback, true)
+          await this.harness.continue({ operationId: `fallback:${end.boundary}` })
+          return
+        } catch (err) {
+          console.error("Retrying on the fallback model failed", err)
+        }
+      }
+    }
+    const key = `turn_handled:${end.boundary}`
+    if (this.ctx.storage.kv.get(key) !== undefined) return
+    this.ctx.storage.kv.put(key, Date.now())
+    const id = replyId(end.boundary)
+    const message: UIMessage = this.messages.find((m) => m.id === id) ?? {
+      id,
+      role: "assistant",
+      parts: [],
+    }
+    const status: TurnResult["status"] = !failure
+      ? "completed"
+      : failure.reason === "aborted"
+        ? "aborted"
+        : "error"
+    try {
+      await this.turnEnded({
+        status,
+        message,
+        ...(failure && status === "error"
+          ? { error: failure.detail ?? failure.reason }
+          : {}),
+      })
+    } catch (err) {
+      console.error("Finishing a turn failed", err)
+    }
+    if (status === "error") void this.setStatus("idle")
+  }
+
+  /** On start: a run that ended while no isolate was watching. */
+  private async recoverRunEnd() {
+    if (this.thread.busy) return
+    const boundary = this.thread.lastBoundary()
+    if (!boundary || boundary.kind === NOTICE_KIND) return
+    if (this.ctx.storage.kv.get(`turn_handled:${boundary.id}`) !== undefined) {
+      return
+    }
+    await this.runEnded({
+      boundary: boundary.id,
+      ...(this.thread.live.runFailure
+        ? { failure: this.thread.live.runFailure }
+        : {}),
+    })
+  }
+
+  /**
+   * A run parked on a card: the turn waits on the user. Batched, so a
+   * round that asks twice notifies once.
+   */
+  #waitingQueued = false
+  private queueWaiting() {
+    if (this.#waitingQueued) return
+    this.#waitingQueued = true
+    setTimeout(() => {
+      this.#waitingQueued = false
+      const message = this.messages.find(
+        (m) => m.id === this.thread.currentReplyId()
+      )
+      if (!message) return
+      void this.turnEnded({ status: "completed", message }).catch((err) =>
+        console.error("Reporting a waiting turn failed", err)
+      )
+    }, 100)
+  }
+
+  /**
+   * The end of a turn, or its pause on a card (`waiting`): status, the
+   * Desk, push notifications, task and routine results.
+   */
+  private async turnEnded(result: TurnResult) {
     const trigger = this.triggerOf(result.message)
     const background = metaOf(trigger).background === true
     const waiting = result.message.parts.some(
@@ -4939,7 +5258,6 @@ export class BotAgent extends Think<Env, BotState> {
     this.detachScripts()
     const status: BotStatus =
       waiting || this.state.scriptApprovals?.length ? "action_needed" : "idle"
-    if (waiting) this.noteApprovalsAsked(result.message)
     const task = metaOf(trigger).task
     // An approval card keeps the turn open; the result goes back once the
     // continuation finishes.
@@ -4976,11 +5294,7 @@ export class BotAgent extends Think<Env, BotState> {
       !wroteSurface(result.message)
     ) {
       await this.report({ status })
-      if (trigger) {
-        await this.schedule(1, "pruneMessages", {
-          ids: [trigger.id, result.message.id],
-        })
-      }
+      if (trigger) this.thread.hide([trigger.id, result.message.id])
       return
     }
 
@@ -5048,57 +5362,23 @@ export class BotAgent extends Think<Env, BotState> {
 
   /**
    * Record how long the bot worked on a reply, for the thread's "Worked for"
-   * header. Approval continuations add to the same message, so time spent
-   * waiting on the user is not counted.
+   * header. A turn that waited on a card adds to the same message.
    */
   private async stampDuration(message: UIMessage) {
     if (this.#turnStartedAt <= 0) return
-    const meta = metaOf(message)
-    const updated: UIMessage = {
-      ...message,
-      metadata: {
-        ...meta,
-        durationMs: (meta.durationMs ?? 0) + (Date.now() - this.#turnStartedAt),
-      } satisfies MessageMeta,
-    }
-    try {
-      await this.updateMessageInHistory(updated)
-      this.broadcast(
-        JSON.stringify({
-          type: CHAT_MESSAGE_TYPES.MESSAGE_UPDATED,
-          message: updated,
-        })
-      )
-    } catch (err) {
-      console.error("Stamping turn duration failed", err)
-    }
+    const meta = this.thread.meta(message.id)
+    this.thread.setMeta(message.id, {
+      durationMs: (meta.durationMs ?? 0) + (Date.now() - this.#turnStartedAt),
+    })
+    this.#turnStartedAt = Date.now()
   }
 
-  /** Schedule callback: remove a background turn that had nothing to say. */
+  /** Schedule callback (kept for schedules made before): hide messages. */
   async pruneMessages(payload: { ids: string[] }) {
-    await this.session.deleteMessages(payload.ids)
-  }
-
-  override onChatError(error: unknown) {
-    this.#turnActive = false
-    void this.applyHeldApprovals()
-    this.detachScripts()
-    void this.setStatus("idle")
-    void this.queueResultDelivery()
-    return error
+    this.thread.hide(payload.ids)
   }
 
   // ── Stuck work ──────────────────────────────────────────────────────
-
-  /** Remember when each approval card first appeared, for reminders. */
-  private noteApprovalsAsked(message: UIMessage) {
-    for (const part of message.parts) {
-      const id = pendingApprovalId(part)
-      if (id && this.ctx.storage.kv.get(`approval_at:${id}`) === undefined) {
-        this.ctx.storage.kv.put(`approval_at:${id}`, Date.now())
-      }
-    }
-  }
 
   /**
    * Schedule callback, every 15 minutes. Nothing waits forever without the
@@ -5111,7 +5391,7 @@ export class BotAgent extends Think<Env, BotState> {
       this.state.status === "thinking" || this.state.status === "working"
     if (
       busy &&
-      !this.#turnActive &&
+      !this.thread.working &&
       now - this.#lastActivity > STALE_STATUS_MS
     ) {
       this.setState({
@@ -5122,46 +5402,26 @@ export class BotAgent extends Think<Env, BotState> {
     // The hub is only a cache of this; heal it on every sweep.
     void this.report({ status: this.state.status })
 
-    for (const message of this.messages) {
-      if (message.role !== "assistant") continue
-      let changed = false
-      const parts = message.parts.map((part) => {
-        const id = pendingApprovalId(part)
-        if (!id) return part
-        const asked = this.ctx.storage.kv.get<number>(`approval_at:${id}`)
-        if (asked === undefined) {
-          this.ctx.storage.kv.put(`approval_at:${id}`, now)
-          return part
-        }
-        if (now - asked > APPROVAL_EXPIRE_MS) {
-          changed = true
-          this.ctx.storage.kv.delete(`approval_at:${id}`)
-          this.ctx.storage.kv.delete(`approval_reminded:${id}`)
-          return expireApproval(part)
-        }
-        if (
-          now - asked > APPROVAL_REMIND_MS &&
-          this.ctx.storage.kv.get(`approval_reminded:${id}`) === undefined
-        ) {
-          this.ctx.storage.kv.put(`approval_reminded:${id}`, now)
-          void this.notify(
-            `Still waiting for your OK: ${clip(textOf(message) || this.state.name, 120)}`
-          )
-        }
-        return part
-      })
-      if (!changed) continue
-      const updated: UIMessage = { ...message, parts }
-      try {
-        await this.updateMessageInHistory(updated)
-        this.broadcast(
-          JSON.stringify({
-            type: CHAT_MESSAGE_TYPES.MESSAGE_UPDATED,
-            message: updated,
+    // Cards: one reminder after a few hours. Pi closes a card nobody
+    // answered after 24 hours (the gate's deadline), and the turn goes on.
+    for (const row of this.thread.pendingApprovals()) {
+      if (now - row.asked_at > APPROVAL_EXPIRE_MS) {
+        // Past its deadline and not yet woken: wake the call to close it.
+        await this.harness
+          .signal(Number(row.task_id) as TaskId, ApprovalSignal, APPROVAL_KEY, {
+            approved: false,
+            reason: EXPIRED_REASON,
           })
+          .catch(() => undefined)
+        this.thread.settle(row.call_id, "expired", EXPIRED_REASON)
+        continue
+      }
+      if (now - row.asked_at > APPROVAL_REMIND_MS && row.reminded_at === null) {
+        this.thread.markReminded(row.call_id, now)
+        const message = this.messages.find((m) => m.id === row.reply_id)
+        void this.notify(
+          `Still waiting for your OK: ${clip((message && textOf(message)) || this.state.name, 120)}`
         )
-      } catch (err) {
-        console.error("Expiring an approval failed", err)
       }
     }
     try {
@@ -5380,16 +5640,10 @@ export class BotAgent extends Think<Env, BotState> {
       `[Pressed "${found.label}" on your surface "${surfaceId}"${surface.title ? ` (${surface.title})` : ""}. Event: ${found.action.event}]`,
       ...(filled ? [JSON.stringify(sent)] : []),
     ].join("\n")
-    await this.runTurn({
-      mode: "submit",
-      idempotencyKey: `surface:${surfaceId}:${version}:${target}`,
-      input: {
-        id: crypto.randomUUID(),
-        role: "user",
-        parts: [{ type: "text", text }],
-        metadata: { at: Date.now(), surfaceAction } satisfies MessageMeta,
-      },
-    })
+    await this.submitInput(
+      { text, metadata: { at: Date.now(), surfaceAction }, source: "chat" },
+      { key: `surface:${surfaceId}:${version}:${target}` }
+    )
   }
 
   /**
@@ -5402,14 +5656,10 @@ export class BotAgent extends Think<Env, BotState> {
     if (!found || !("say" in found.action)) {
       throw new Error("That button does nothing here.")
     }
-    await this.runTurn({
-      mode: "submit",
-      input: {
-        id: crypto.randomUUID(),
-        role: "user",
-        parts: [{ type: "text", text: found.action.say }],
-        metadata: { at: Date.now() } satisfies MessageMeta,
-      },
+    await this.submitInput({
+      text: found.action.say,
+      metadata: { at: Date.now() },
+      source: "chat",
     })
   }
 
@@ -5555,54 +5805,215 @@ export class BotAgent extends Think<Env, BotState> {
   }
 
   /**
-   * Answer an approval card from outside the chat (the sidebar). Same path
-   * Think takes for an approval resolved without a chat socket; the
-   * continuation waits until every card in the reply is answered.
+   * Answer a card, from the chat or the Desk. The parked call wakes with
+   * the answer: approved, it runs (with the user's edits to a draft);
+   * declined, the model hears why.
    */
-  async answerApproval(approvalId: string, approved: boolean) {
-    const part = this.messages
-      .flatMap((m) => m.parts)
-      .find((p) => pendingApprovalId(p) === approvalId) as
-      { toolCallId?: string } | undefined
-    if (!part?.toolCallId) throw new Error("That was already answered.")
-    if (this.#turnActive) {
-      this.#heldApprovals.set(approvalId, approved)
-      return
+  @callable()
+  async answerApproval(approvalId: string, approved: boolean, reason?: string) {
+    const row = this.thread.approval(approvalId)
+    if (!row || row.status !== "pending") {
+      throw new Error("That was already answered.")
     }
-    const { toolCallId } = part
-    // Think keeps these private; they are its RPC approval path. The wrap
-    // in watchChatApprovals syncs the Desk.
-    const think = this as unknown as {
-      _enqueueInteractionApply(apply: () => Promise<void>): Promise<unknown>
-      _applyToolApproval(toolCallId: string, approved: boolean): Promise<void>
-      _queueConnectionlessContinuation(): Promise<void>
-    }
-    await think._enqueueInteractionApply(() =>
-      think._applyToolApproval(toolCallId, approved)
+    const answer = approved ? undefined : reason?.trim() || undefined
+    const result = await this.harness.signal(
+      Number(row.task_id) as TaskId,
+      ApprovalSignal,
+      APPROVAL_KEY,
+      { approved, ...(answer ? { reason: answer } : {}) }
     )
-    if (!this.hasPendingApproval()) {
-      await think._queueConnectionlessContinuation()
+    if (result === "closed" || result === "not_found") {
+      this.thread.settle(approvalId, "expired", EXPIRED_REASON)
+      throw new Error("That is no longer waiting.")
     }
-  }
-
-  /** Desk answers held while a turn streamed, now that it has ended. */
-  private async applyHeldApprovals() {
-    const held = [...this.#heldApprovals]
-    this.#heldApprovals.clear()
-    for (const [approvalId, approved] of held) {
-      try {
-        await this.answerApproval(approvalId, approved)
-      } catch (err) {
-        // Answered in the chat meanwhile, or the turn moved past it.
-        console.error("Applying a held approval failed", err)
-      }
+    this.thread.settle(approvalId, approved ? "approved" : "denied", answer)
+    this.syncDesk()
+    if (this.state.status === "action_needed" && !this.needsUser()) {
+      await this.setStatus(this.thread.busy ? "working" : "idle")
     }
   }
 
   private hasPendingApproval() {
-    return this.messages.some(
-      (m) => m.role === "assistant" && m.parts.some((p) => pendingApprovalId(p))
+    return this.thread.pendingApprovals().length > 0
+  }
+
+  /**
+   * Close every card still waiting, without running what it asked for:
+   * the user moved past it, or the work was stopped. `triggerId` limits it
+   * to the cards of the turn that answered that input.
+   */
+  private async denyPending(
+    reason: (row: { tool: string }) => string,
+    triggerId?: string
+  ) {
+    for (const row of this.thread.pendingApprovals()) {
+      if (triggerId && row.trigger_id !== triggerId) continue
+      const text = reason(row)
+      await this.harness
+        .signal(Number(row.task_id) as TaskId, ApprovalSignal, APPROVAL_KEY, {
+          approved: false,
+          reason: text,
+        })
+        .catch(() => undefined)
+      this.thread.settle(row.call_id, "denied", text)
+    }
+    this.syncDesk()
+  }
+
+  /**
+   * Put an input into Pi. A new input moves past any card still waiting,
+   * as a typed reply does: the cards close as not done, and the input
+   * joins the run (chat) or follows it.
+   */
+  private async submitInput(
+    input: { text: string; metadata: MessageMeta; source: InputSource },
+    options: { key?: string; id?: string } = {}
+  ) {
+    const background = input.metadata.background === true
+    const chat = input.source === "chat"
+    const data: InputData = {
+      id: options.id ?? crypto.randomUUID(),
+      text: input.text,
+      metadata: input.metadata,
+      source: input.source,
+    }
+    if (this.hasPendingApproval()) {
+      await this.denyPending((row) =>
+        row.tool === "ask_user" && chat ? SUPERSEDED_CHOICE : SUPERSEDED_REASON
+      )
+    }
+    await this.prepareTurn(background)
+    if (!this.thread.busy) {
+      await this.useModel(this.modelId(background))
+    }
+    await this.harness.submit(input.text, {
+      operationId: operationId(options.key) ?? data.id,
+      whenBusy: chat ? "steer" : "followUp",
+      // A message its sender cannot send again survives a Stop.
+      onAbort: chat ? "withdraw" : "keep",
+      entry: { kind: INPUT_KIND, data: data as never },
+    })
+  }
+
+  /** A message from the chat, as the user typed it. */
+  @callable()
+  async sendMessage(text: string, metadata: MessageMeta = {}) {
+    const clean = text.trim()
+    if (!clean) throw new Error("Type a message first.")
+    const firstLook = metadata.origin?.kind === "first-look"
+    const meta: MessageMeta = {
+      at: Date.now(),
+      ...(metadata.replyTo ? { replyTo: metadata.replyTo } : {}),
+      ...(metadata.pick ? { pick: metadata.pick } : {}),
+      ...(firstLook ? { origin: metadata.origin } : {}),
+    }
+    await this.submitInput({
+      text: clean,
+      metadata: meta,
+      source: firstLook ? "first-look" : "chat",
+    })
+  }
+
+  /** Stop: the running turn ends, and what it handed out stops with it. */
+  @callable()
+  async stop() {
+    await this.denyPending(() => "Stopped by the user before this ran.")
+    await this.harness.abort()
+  }
+
+  /** A message the bot shows without the model writing it. */
+  private async writeNotice(text: string, metadata?: MessageMeta, id?: string) {
+    const data: NoticeData = {
+      id: id ?? crypto.randomUUID(),
+      parts: [{ type: "text", text }],
+      metadata: { at: Date.now(), ...metadata },
+    }
+    const conversation = await this.harness.conversation("1")
+    await conversation.submit(
+      {
+        type: "write",
+        entry: {
+          kind: NOTICE_KIND,
+          data: data as never,
+          model: [assistantMessage(text, this.env.MODEL)],
+        },
+      },
+      BACKGROUND_CONTEXT
     )
+    return data.id
+  }
+
+  /**
+   * A user-role note in the transcript that starts no turn, such as a
+   * settings change. The model reads it on its next turn.
+   */
+  private async writeNote(
+    text: string,
+    metadata: MessageMeta,
+    source: InputSource
+  ) {
+    const data: InputData = { id: crypto.randomUUID(), text, metadata, source }
+    const conversation = await this.harness.conversation("1")
+    await conversation.submit(
+      {
+        type: "write",
+        entry: {
+          kind: INPUT_KIND,
+          data: data as never,
+          model: [{ role: "user", content: text, timestamp: Date.now() }],
+        },
+      },
+      BACKGROUND_CONTEXT
+    )
+    // A note has no reply: nothing to finish when the bot starts.
+    const boundary = this.thread.lastBoundary()
+    if (boundary) {
+      this.ctx.storage.kv.put(`turn_handled:${boundary.id}`, Date.now())
+    }
+  }
+
+  /** A demo bot's history, as entries (seedDemo). */
+  private async seedMessages(messages: UIMessage[]) {
+    for (const message of messages) {
+      const text = message.parts
+        .filter((p) => p.type === "text")
+        .map((p) => p.text)
+        .join("\n")
+      if (!text.trim()) continue
+      if (message.role === "user") {
+        await this.writeNote(text, metaOf(message), "chat")
+      } else {
+        await this.writeNotice(text, metaOf(message), message.id)
+      }
+    }
+  }
+
+  /**
+   * search_history: the thread's messages that contain the query as a
+   * phrase, else those with the most of its words, newest first.
+   */
+  private searchHistory(query: string, limit: number): UIMessage[] {
+    const messages = this.messages.filter(
+      (m) => m.role === "user" || m.role === "assistant"
+    )
+    const needle = query.toLowerCase().trim()
+    const phrase = messages.filter((m) =>
+      textOf(m).toLowerCase().includes(needle)
+    )
+    if (phrase.length) return phrase.slice(-limit).reverse()
+    const words = [...new Set(needle.split(/[^\p{L}\p{N}@.]+/u))].filter(
+      (w) => w.length > 2
+    )
+    if (!words.length) return []
+    return messages
+      .map((m, i) => {
+        const text = textOf(m).toLowerCase()
+        return { m, i, n: words.filter((w) => text.includes(w)).length }
+      })
+      .filter((hit) => hit.n > 0)
+      .sort((a, b) => b.n - a.n || b.i - a.i)
+      .slice(0, limit)
+      .map((hit) => hit.m)
   }
 
   // ── Messages that do not come from the human ────────────────────────
@@ -5628,16 +6039,10 @@ export class BotAgent extends Think<Env, BotState> {
       ...(options.task ? { task: options.task } : {}),
       ...(options.taskResult ? { taskResult: options.taskResult } : {}),
     }
-    await this.runTurn({
-      mode: "submit",
-      idempotencyKey: options.key,
-      input: {
-        id: crypto.randomUUID(),
-        role: "user",
-        parts: [{ type: "text", text }],
-        metadata,
-      },
-    })
+    await this.submitInput(
+      { text, metadata, source: origin.kind },
+      { key: options.key }
+    )
   }
 
   /**
@@ -5745,7 +6150,7 @@ export class BotAgent extends Think<Env, BotState> {
   /** Schedule callback: hand every result that came back to the model at once. */
   async deliverTaskResults() {
     // The turn's end delivers them, together with anything else by then.
-    if (this.#turnActive) return
+    if (this.thread.working) return
     const rows = this.sql<DelegationRow>`SELECT * FROM delegations
       WHERE result IS NOT NULL AND delivered_at IS NULL
       ORDER BY finished_at ASC`
@@ -5859,22 +6264,17 @@ export class BotAgent extends Think<Env, BotState> {
    */
   async cancelTask(taskId: string) {
     const doneKey = `task_done:${taskId}`
-    const pending = await this.listSubmissions({
-      status: ["pending", "running"],
-    })
+    const pending = await this.harness.pending()
     let stopped = false
     for (const submission of pending) {
-      const key = submission.idempotencyKey ?? ""
+      const key = submission.operationId
       if (!/^(task|pipeline|client-task):/.test(key)) continue
       if (!key.endsWith(`:${taskId}`)) continue
-      const done = await this.cancelSubmission(
-        submission.submissionId,
-        "Stopped by whoever handed it out."
-      )
-      if (done.outcome === "cancelled") stopped = true
+      const done = await this.harness.abort({ operationId: key })
+      if (done) stopped = true
     }
-    // A running turn reports "stopped" from onChatResponse, which the
-    // sender ignores. Anything else must not report later.
+    // A running turn reports "stopped" from its end, which the sender
+    // ignores. Anything else must not report later.
     if (stopped) return
     if (this.ctx.storage.kv.get(doneKey) !== undefined) return
     this.ctx.storage.kv.put(doneKey, Date.now())
@@ -5883,38 +6283,14 @@ export class BotAgent extends Think<Env, BotState> {
       (m) => m.role === "user" && metaOf(m).task?.id === taskId
     )
     if (index === -1) return
-    await this.closeApprovalsAfter(
-      index,
-      "Stopped before anyone answered, so this was not done."
+    await this.denyPending(
+      () => "Stopped before anyone answered, so this was not done.",
+      messages[index].id
     )
     await this.cancelDelegations({ triggerId: messages[index].id })
     if (this.state.status === "action_needed" && !this.needsUser()) {
       await this.setStatus("idle")
     }
-  }
-
-  /** Deny every card still waiting in the reply to the user message at `index`. */
-  private async closeApprovalsAfter(index: number, reason: string) {
-    const messages = this.messages
-    for (let i = index + 1; i < messages.length; i++) {
-      const message = messages[i]
-      if (message.role === "user") break
-      if (!message.parts.some((p) => pendingApprovalId(p))) continue
-      const updated: UIMessage = {
-        ...message,
-        parts: message.parts.map((part) =>
-          pendingApprovalId(part) ? expireApproval(part, reason) : part
-        ),
-      }
-      await this.updateMessageInHistory(updated)
-      this.broadcast(
-        JSON.stringify({
-          type: CHAT_MESSAGE_TYPES.MESSAGE_UPDATED,
-          message: updated,
-        })
-      )
-    }
-    this.syncDesk()
   }
 
   /**
@@ -5926,7 +6302,7 @@ export class BotAgent extends Think<Env, BotState> {
   private async settleStranded(now: number) {
     const messages = this.messages
     const busy =
-      this.#turnActive ||
+      this.thread.busy ||
       this.state.status === "thinking" ||
       this.state.status === "working"
     for (let i = 0; i < messages.length; i++) {
@@ -5993,7 +6369,7 @@ export class BotAgent extends Think<Env, BotState> {
   }
 
   /** Send a finished task's final reply back to whoever handed it out. */
-  private async finishTask(task: BotTask, result: ChatResponseResult) {
+  private async finishTask(task: BotTask, result: TurnResult) {
     await this.reportTask(task, {
       status:
         result.status === "completed"
@@ -6345,7 +6721,7 @@ export class BotAgent extends Think<Env, BotState> {
   /** Record how a routine run ended; retry or tell the user if it failed. */
   private async finishRoutineRun(
     run: NonNullable<MessageMeta["routine"]>,
-    result: ChatResponseResult,
+    result: TurnResult,
     outcome: { waiting: boolean; quiet: boolean }
   ) {
     const row = this.sql<{ name: string; status: string }>`SELECT name, status
@@ -6423,17 +6799,11 @@ export class BotAgent extends Think<Env, BotState> {
         at: now,
       })
     )
-    await this.addMessages([
-      {
-        id: noticeId,
-        role: "assistant",
-        parts: [{ type: "text", text: notice }],
-        metadata: {
-          origin: { kind: "routine", name: row.name },
-          at: now,
-        } satisfies MessageMeta,
-      },
-    ])
+    await this.writeNotice(
+      notice,
+      { origin: { kind: "routine", name: row.name }, at: now },
+      noticeId
+    )
     await this.report({
       status: "idle",
       unread: true,
@@ -6846,47 +7216,9 @@ export class BotAgent extends Think<Env, BotState> {
     return olderThan(this.messages, beforeId)
   }
 
-  /**
-   * Think sends the browser the whole transcript: on connect, after every
-   * change, and when it rolls back a dropped send. For a long chat that is
-   * megabytes each time, read and drawn in full. Send the newest
-   * CLIENT_MESSAGES instead; older ones load on request (olderMessages).
-   *
-   * Safe because Think only upserts what a browser posts back: it never
-   * deletes a message the browser left out. These are Think internals
-   * (0.21); if they move, the bot warns and sends everything, as before.
-   */
-  private windowClientTranscript() {
-    const think = this as unknown as {
-      _broadcast?: (message: unknown, exclude?: string[]) => void
-      _buildIdleConnectMessages?: () => Promise<unknown[]>
-      _rollbackDroppedSubmit?: (connection: {
-        send(data: string): void
-      }) => void
-    }
-    const broadcast = think._broadcast
-    const idle = think._buildIdleConnectMessages
-    if (
-      typeof broadcast !== "function" ||
-      typeof idle !== "function" ||
-      typeof think._rollbackDroppedSubmit !== "function"
-    ) {
-      console.warn("Think internals moved: sending the whole transcript")
-      return
-    }
-    think._broadcast = (message, exclude) =>
-      broadcast.call(this, windowFrame(message), exclude)
-    think._buildIdleConnectMessages = async () =>
-      (await idle.call(this)).map(windowFrame)
-    think._rollbackDroppedSubmit = (connection) =>
-      connection.send(
-        JSON.stringify(
-          windowFrame({
-            type: CHAT_MESSAGE_TYPES.CHAT_MESSAGES,
-            messages: this.messages,
-          })
-        )
-      )
+  /** A chat opened: it gets the thread as it is, then changes. */
+  override onConnect(connection: Connection) {
+    connection.send(this.thread.fullFrame())
   }
 
   // ── Browser-facing (settings and the Computer panel) ────────────────
@@ -6933,27 +7265,24 @@ export class BotAgent extends Think<Env, BotState> {
   private async noteAccessChange() {
     // Mid-turn or waiting on an approval, a new message would break the
     // turn: the prompt's "# Running the team" has to do on its own.
-    if (this.#turnActive || this.hasPendingApproval()) return
+    if (this.thread.busy || this.hasPendingApproval()) return
     const manage = this.state.access === "manage"
     const text = manage
       ? '[Settings] The user turned on "Manage other bots" for you. From now on you have create_bot, update_bot, pause_bot, resume_bot and delete_bot. Anything you said earlier in this chat about not being able to do this is out of date.'
       : '[Settings] The user turned off "Manage other bots" for you. You no longer have create_bot, update_bot, pause_bot, resume_bot or delete_bot.'
-    await this.addMessages([
+    await this.writeNote(
+      text,
       {
-        id: crypto.randomUUID(),
-        role: "user",
-        parts: [{ type: "text", text }],
-        metadata: {
-          origin: {
-            kind: "settings",
-            name: manage
-              ? "Can now manage your other bots"
-              : "Can no longer manage your other bots",
-          },
-          at: Date.now(),
-        } satisfies MessageMeta,
+        origin: {
+          kind: "settings",
+          name: manage
+            ? "Can now manage your other bots"
+            : "Can no longer manage your other bots",
+        },
+        at: Date.now(),
       },
-    ])
+      "settings"
+    )
   }
 
   /** Durable Object RPC from the UserHub, which also marks it in the directory. */
@@ -6963,8 +7292,7 @@ export class BotAgent extends Think<Env, BotState> {
 
   /** Durable Object RPC: this bot's latest messages, for another bot to read. */
   async transcript(limit: number) {
-    const history = await this.session.getHistory()
-    return history
+    return this.messages
       .filter((m) => m.role === "user" || m.role === "assistant")
       .slice(-limit)
       .map((m) => {
@@ -7011,7 +7339,7 @@ export class BotAgent extends Think<Env, BotState> {
       }
     }
     this.setState({ ...this.state, proactive: next })
-    await this.internal_reconcileScheduledTasks()
+    await this.syncCheckInSchedule()
   }
 
   /** The browser reports its zone so quiet hours mean the user's night. */
@@ -7103,6 +7431,19 @@ export class BotAgent extends Think<Env, BotState> {
         messageId: result.messageId,
       }
     } catch (err) {
+      // Workers Free sends only to the account's verified addresses.
+      if (
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        err.code === "E_RECIPIENT_PLAN_RESTRICTED"
+      ) {
+        return {
+          sent: false,
+          error:
+            "This Cloudflare account is on the Workers Free plan, which sends email only to its verified destination addresses. Verify the recipient in Email Routing, or upgrade to Workers Paid to send to anyone.",
+        }
+      }
       return {
         sent: false,
         error: err instanceof Error ? err.message : String(err),
@@ -7266,7 +7607,7 @@ export class BotAgent extends Think<Env, BotState> {
 
   @callable()
   async getMemory(): Promise<string> {
-    return this.session.getContextBlock("memory")?.content ?? ""
+    return this.memory()
   }
 
   @callable()
@@ -7274,7 +7615,7 @@ export class BotAgent extends Think<Env, BotState> {
     if (content.length > MAX_MEMORY_CHARS) {
       throw new Error(`Memory is limited to ${MAX_MEMORY_CHARS} characters.`)
     }
-    await this.session.replaceContextBlock("memory", content)
+    this.writeMemory(content)
     this.logMemory("user", content)
   }
 
@@ -7294,7 +7635,7 @@ export class BotAgent extends Think<Env, BotState> {
       content: string
     }>`SELECT content FROM memory_revisions WHERE id = ${revisionId}`[0]
     if (!row) return
-    await this.session.replaceContextBlock("memory", row.content)
+    this.writeMemory(row.content)
     this.logMemory("restored", row.content)
   }
 

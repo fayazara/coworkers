@@ -237,7 +237,15 @@ export interface SpendSummary {
   days: { day: string; cost: number }[]
 }
 
-export type RulePolicy = "allow" | "ask" | "block"
+/**
+ * What a bot may do in one class of action:
+ * - allow: just do it
+ * - auto: a reviewer model checks each action against what the user asked
+ *   for, and lets it through or stops it (Claude Code's auto mode)
+ * - ask: an approval card for each one
+ * - block: never
+ */
+export type RulePolicy = "allow" | "auto" | "ask" | "block"
 
 /** Action classes a rule applies to. Each maps to one or more tools. */
 export const ACTION_CLASSES = [
@@ -287,7 +295,7 @@ export const DEFAULT_RULES: Record<ActionClass, RulePolicy> = {
   shell: "allow",
   browse: "allow",
   browser: "allow",
-  apps: "ask",
+  apps: "auto",
   bots: "allow",
   routines: "allow",
   manage: "ask",

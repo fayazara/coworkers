@@ -587,3 +587,129 @@ describe("outside agents", () => {
     ).toMatchObject({ ok: false, code: "not_found" })
   })
 })
+
+describe("the auto policy", () => {
+  const withRules = (rules: Partial<typeof DEFAULT_RULES>) =>
+    botCaller({ level: "manage", rules: { ...DEFAULT_RULES, ...rules } })
+
+  it("sits between ask and allow when setting rules", () => {
+    // block 0 < ask 1 < auto 2 < allow 3
+    const askBot = withRules({ apps: "ask" })
+    expect(rulesCeiling(askBot, { apps: "auto" })).toMatchObject({
+      code: "ceiling",
+    })
+    expect(rulesCeiling(askBot, { apps: "ask" })).toBeNull()
+
+    const autoBot = withRules({ apps: "auto" })
+    expect(rulesCeiling(autoBot, { apps: "auto" })).toBeNull()
+    expect(rulesCeiling(autoBot, { apps: "ask" })).toBeNull()
+    expect(rulesCeiling(autoBot, { apps: "block" })).toBeNull()
+    expect(rulesCeiling(autoBot, { apps: "allow" })).toMatchObject({
+      code: "ceiling",
+    })
+  })
+
+  it("caps allow at auto, and leaves stricter policies alone", () => {
+    const ceiling = { ...DEFAULT_RULES, shell: "auto" as const }
+    const rules = {
+      ...DEFAULT_RULES,
+      shell: "allow" as const,
+      apps: "ask" as const,
+      email: "block" as const,
+    }
+    const capped = capRules(rules, ceiling)
+    expect(capped.shell).toBe("auto")
+    expect(capped.apps).toBe("ask")
+    expect(capped.email).toBe("block")
+  })
+
+  it("lets an outside agent keep apps at auto, the default, but not allow", () => {
+    const agent = {
+      kind: "client",
+      clientId: "cl1",
+      label: "x",
+      level: "manage",
+    } as const
+    expect(rulesCeiling(agent, { apps: "auto" })).toBeNull()
+    expect(rulesCeiling(agent, { apps: "allow" })).toMatchObject({
+      code: "ceiling",
+    })
+    // manage defaults to ask: auto would be looser.
+    expect(rulesCeiling(agent, { manage: "auto" })).toMatchObject({
+      code: "ceiling",
+    })
+  })
+
+  it("is accepted by the rules schema and rejects anything else", async () => {
+    const hub = fakeHub()
+    const manager = botCaller({ level: "manage" })
+    expect(
+      await runOperation(updateBot, ctx({ caller: manager, hub }), {
+        bot: "b2",
+        rules: { shell: "auto" },
+      })
+    ).toEqual({ updated: true, link: "coworkers://bot/b2" })
+    expect(
+      await runOperation(updateBot, ctx({ caller: manager, hub }), {
+        bot: "b2",
+        rules: { shell: "sometimes" },
+      })
+    ).toMatchObject({ ok: false, code: "invalid" })
+  })
+})
+
+describe("ceilings", () => {
+  it("does nothing when no rules or access are given", () => {
+    const bot = botCaller()
+    expect(rulesCeiling(bot, undefined)).toBeNull()
+    expect(accessCeiling(bot, undefined)).toBeNull()
+  })
+
+  it("reports the rules before the access when both are too loose", async () => {
+    const { settingsCeiling } = await import("./access")
+    const bot = botCaller({
+      level: "act",
+      rules: { ...DEFAULT_RULES, shell: "ask" },
+    })
+    const over = settingsCeiling(bot, {
+      rules: { shell: "allow" },
+      access: "manage",
+    })
+    expect(over).toMatchObject({ code: "ceiling" })
+    expect(over!.error).toContain("shell")
+    expect(settingsCeiling(bot, { access: "manage" })!.error).toContain(
+      '"manage"'
+    )
+  })
+
+  it("runs the ceiling on parsed input, after the level and approval checks", async () => {
+    const ceiling = vi.fn(() => null)
+    const run = vi.fn(async () => ({ ran: true }))
+    const { z } = await import("zod")
+    const op = {
+      name: "x",
+      description: "",
+      input: z.object({ n: z.number() }),
+      level: "act" as const,
+      effect: "destructive" as const,
+      ceiling,
+      run,
+    }
+    expect(await runOperation(op, ctx(), { n: 1 })).toMatchObject({
+      code: "needs_approval",
+    })
+    expect(ceiling).not.toHaveBeenCalled()
+    expect(await runOperation(op, ctx({ approved: true }), { n: 1 })).toEqual({
+      ran: true,
+    })
+    expect(ceiling).toHaveBeenCalledWith(expect.anything(), { n: 1 })
+  })
+
+  it("names the failing field paths in an invalid-input error", async () => {
+    const result = await runOperation(readBot, ctx(), { bot: "b2", limit: 99 })
+    expect(result).toMatchObject({ ok: false, code: "invalid" })
+    expect((result as { error: string }).error).toMatch(/^limit: /)
+    const whole = await runOperation(readBot, ctx(), "not an object")
+    expect((whole as { error: string }).error).toMatch(/^input: /)
+  })
+})

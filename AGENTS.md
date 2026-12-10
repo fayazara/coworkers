@@ -14,11 +14,11 @@ Durable Object with its own chat, memory, routines, computer and browser.
 | -------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Worker entry   | `src/server.ts`                                                                   | Auth-checks and routes `/agents/*`, then hands off to TanStack Start. Exports the Durable Object classes.                                                                         |
 | `UserHub`      | `src/agents/user-hub.ts`                                                          | One per user. Bot directory (sidebar), bot-to-bot relay, and every MCP connection (one sign-in per user; bots call tools through `appCatalog()` / `callAppTool()`).               |
-| `BotAgent`     | `src/agents/bot-agent.ts`                                                         | One per bot (`<userId>:<botId>`). Extends `Think`. Tools, rules, routines, computer, browser. Holds no MCP connections of its own.                                                |
+| `BotAgent`     | `src/agents/bot-agent.ts`                                                         | One per bot (`<userId>:<botId>`). Extends `Agent` and runs its loop on `PiHarness` (`src/agents/pi/`): permission gate, auto-mode reviewer, transcript projection. Tools, rules, routines, computer, browser. Holds no MCP connections of its own.                                                |
 | Models         | `src/lib/models.ts`, `src/agents/models.ts`                                       | Model catalog (shared) and the AI Gateway model factory. Account choice on `UserHub`, per-bot override in `BotState.model`, Workers AI fallback.                                  |
 | System prompt  | `src/agents/prompt.ts`                                                            | Stable "soul" plus per-turn context.                                                                                                                                              |
 | Desk           | `src/agents/desk.ts`, `src/routes/_app/index.tsx`, `src/components/desk-card.tsx` | Home screen of cards. Bots build them (`desk.ts`), the `UserHub` stores them (`desk_cards`) and closes approval cards once they are answered anywhere. Plan: `docs/desk-plan.md`. |
-| Skills         | `src/agents/skill-*.ts`, `src/components/skill-install.tsx`                       | Agent Skills from GitHub or `/.well-known/agent-skills/`. Installed ones live once on the `UserHub`, scoped to bots or all; bots get them from `getSkills()`. Only the user can install.  |
+| Skills         | `src/agents/skill-*.ts`, `src/components/skill-install.tsx`                       | Agent Skills from GitHub or `/.well-known/agent-skills/`. Installed ones live once on the `UserHub`, scoped to bots or all; bots get them through `skillSources()` (the `agents.skills` extension). Only the user can install.  |
 | Operations     | `src/control/`                                                                    | One definition per action (bots, the browser, later `/mcp`): `runOperation` checks caller, level, approval and ceiling. Plan: `docs/mcp-plan.md`.                                 |
 | Outside agents | `src/mcp/`, `src/components/agents-settings.tsx`                                  | OAuth server, consent page (`/oauth/authorize`) and `/mcp` serving the operations to Claude Code, Codex and other MCP clients. Storage: the `OAuthStore` Durable Object.          |
 | Shared types   | `src/lib/types.ts`                                                                | Imported by both the agents and the client. No server-only imports.                                                                                                               |
@@ -61,12 +61,12 @@ Things that will bite you:
 - **Scripts (`run_js`) replay after a restart.** The JavaScript backend runs
   with `onInterrupt: "replay"`: a run cut off by a deploy restarts and every
   host call it already made is answered from a journal. Host module
-  functions (`ws:*`) must therefore be safe to run again up to their
+  functions (`codemode:*`) must therefore be safe to run again up to their
   `ctx.interrupt()`, and anything with side effects that cannot dedupe on
   `ctx.callId` must be wrapped in `unsafeToRepeat()`. `script_runs` tracks
   each run so its result reaches the bot as a message once its turn is gone.
-- **A skill is only what `getSkills()` returns.** Do not switch to Think's
-  workspace source: bots have a networked shell, so any file they fetched
+- **A skill is only what `skillSources()` returns.** Do not add a workspace
+  folder source: bots have a networked shell, so any file they fetched
   into that folder would become a skill with no review. Installed skills come
   from the hub, learned ones from `BotState.skills`.
 - **`cf dev` needs a Cloudflare login** because `AI` and `BROWSER` are
@@ -74,7 +74,7 @@ Things that will bite you:
   (`npx wrangler login`), which can differ from `cf auth login`.
 - The route tree (`src/routeTree.gen.ts`) is regenerated by `pnpm dev` and
   `pnpm build`. Do not run `npx tsr`; that is an unrelated package.
-- Agent packages (`agents`, `@cloudflare/think`, `@cloudflare/computer`)
+- Agent packages (`agents`, `@earendil-works/pi-*`, `@cloudflare/computer`)
   move fast. Read the types in `node_modules` and the docs at
   `https://developers.cloudflare.com/agents/llms.txt` before changing how
   they are used.
@@ -176,7 +176,17 @@ pnpm typecheck   # regenerate binding types, then tsc
 pnpm cf-typegen  # cf workers types → .cloudflare/types/index.d.ts
 pnpm db:generate # drizzle-kit generate (after a schema exists)
 pnpm format      # prettier
+pnpm test        # unit + Pi harness tests in Node (src/**/*.test.ts)
+pnpm test:workers # BotAgent/UserHub in workerd with a fake model (tests/workers)
 ```
+
+- Tests: pure logic gets a sibling `*.test.ts`. The permission gate and
+  auto mode run in a real Pi harness (`MemoryStorage` + the `faux` model,
+  see `src/agents/pi/permissions.test.ts`). Durable Object behaviour
+  (callables, WebSocket frames, approvals, routines, cross-bot relay) goes
+  in `tests/workers`, which runs in workerd through
+  `@cloudflare/vitest-plugin` with its own `vitest.config.ts`; see its
+  README.
 
 - Use `pnpm run deploy`, not `pnpm deploy` — the latter is a pnpm built-in
   that does something else.

@@ -5,7 +5,7 @@
 # Durable Object's SQLite, so files written here show up in the bot's other
 # tools and the other way round. Its tag must match the installed
 # @cloudflare/computer version.
-FROM ghcr.io/cloudflare/computer-computerd-linux-x64:0.8.0 AS computerd
+FROM ghcr.io/cloudflare/computer-computerd-linux-x64:0.11.5 AS computerd
 
 # stable-slim is trixie: computerd needs libfuse 3.17 or newer.
 FROM debian:stable-slim

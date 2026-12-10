@@ -1,36 +1,13 @@
 import { describe, expect, it } from "vitest"
 import type { UIMessage } from "ai"
 import {
-  CLIENT_MESSAGES,
   droppedFromFront,
   olderThan,
-  windowFrame,
   withEarlier,
 } from "./transcript-window"
 
 const msg = (id: string): UIMessage => ({ id, role: "user", parts: [] })
 const many = (n: number) => Array.from({ length: n }, (_, i) => msg(`m${i}`))
-
-describe("windowFrame", () => {
-  it("cuts a long chat-messages frame to the newest messages", () => {
-    const frame = {
-      type: "cf_agent_chat_messages",
-      messages: many(CLIENT_MESSAGES + 10),
-      connect: true,
-    }
-    const out = windowFrame(frame)
-    expect(out.messages).toHaveLength(CLIENT_MESSAGES)
-    expect(out.messages[0].id).toBe("m10")
-    expect(out.connect).toBe(true)
-  })
-
-  it("leaves short chats and other frames alone", () => {
-    const short = { type: "cf_agent_chat_messages", messages: many(3) }
-    expect(windowFrame(short)).toBe(short)
-    const other = { type: "cf_agent_message_updated", messages: many(99) }
-    expect(windowFrame(other)).toBe(other)
-  })
-})
 
 describe("olderThan", () => {
   it("returns the messages just before one, oldest first", () => {

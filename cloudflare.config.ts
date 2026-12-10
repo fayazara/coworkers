@@ -54,16 +54,14 @@ export default defineConfig({
   containers: WITH_CONTAINER ? [computer] : [],
   worker: {
     name: WORKER_NAME,
-    compatibilityDate: "2026-09-01",
+    // From 2026-10-01 a pending I/O task (a long run_js script, a call to
+    // another Durable Object) keeps its Durable Object in memory; from
+    // 2026-11-17 the new module registry and request.signal are on; from
+    // 2026-12-01, Temporal.
+    compatibilityDate: "2026-12-01",
     // No `experimental`: Cloudflare refuses to deploy Workers that set it
     // (error 10021), though @cloudflare/computer's README asks for it.
-    // durable_object_io_tasks_prevent_eviction: a script (run_js) keeps its
-    // Durable Object in memory while it runs, so a long one is not evicted
-    // after a minute. It is the default from compatibility date 2026-10-01.
-    compatibilityFlags: [
-      "nodejs_compat",
-      "durable_object_io_tasks_prevent_eviction",
-    ],
+    compatibilityFlags: ["nodejs_compat"],
     // Custom entry (not "@tanstack/react-start/server-entry") so the Worker
     // can export Durable Object classes and route /agents/* first.
     entrypoint: "./src/server.ts",

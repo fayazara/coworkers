@@ -7,7 +7,7 @@ import {
 import type { Connection as AgentConnection, ConnectionContext } from "agents"
 import { generateText } from "ai"
 import { z } from "zod"
-import webpush from "web-push"
+import * as webpush from "web-push"
 import { DEFAULT_MODEL_SETTINGS, isModelId } from "@/lib/models"
 import type { ModelSettings, ModelTestResult } from "@/lib/models"
 import { botIdFromLink } from "@/lib/bot-links"
@@ -381,16 +381,29 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
     }
     if (!this.state.spend) {
       this.setState({ ...this.state, spend: this.spendSummary(null) })
-      await this.schedule(5, "syncSpend")
+      await this.schedule(5, "syncSpend", undefined, { idempotent: true })
     }
   }
 
   #syncingSpend?: Promise<void>
 
-  /** Schedule callback: read new AI Gateway logs into spend_daily. */
+  /**
+   * Schedule callback: read new AI Gateway logs into spend_daily. A read
+   * can take minutes (up to SPEND_MAX_PAGES fetches), longer than the
+   * scheduler lets a job run before it calls it hung, restarts it, and
+   * after three restarts gives up on it. So the job only starts the read
+   * and returns; keepAliveWhile holds the object until it finishes.
+   */
   async syncSpend() {
+    void this.keepAliveWhile(() => this.spendRead()).catch((err) =>
+      console.error("Reading AI Gateway logs failed", err)
+    )
+  }
+
+  /** One read at a time; a second caller waits for the running one. */
+  private spendRead() {
     const access = this.spendAccess()
-    if (!access) return
+    if (!access) return Promise.resolve()
     this.#syncingSpend ??= this.readSpend(access.account, access.token).finally(
       () => (this.#syncingSpend = undefined)
     )
@@ -505,7 +518,7 @@ export class UserHub extends Agent<Env, HubState> implements HubPort {
   @callable()
   async refreshSpend() {
     if (!this.spendAccess()) throw new Error("Spend is not set up.")
-    await this.syncSpend()
+    await this.spendRead()
   }
 
   /**

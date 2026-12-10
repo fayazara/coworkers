@@ -15,7 +15,7 @@ export const MAX_BOT_HOPS = 6
 const TO_DESCRIPTION =
   "The other bot: its link or id from # Other bots, or its name"
 
-const rulePolicy = z.enum(["allow", "ask", "block"])
+const rulePolicy = z.enum(["allow", "auto", "ask", "block"])
 /**
  * One optional field per class, not a record: a record's `propertyNames`
  * is JSON Schema some model providers reject in tool parameters.

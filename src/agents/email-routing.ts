@@ -31,7 +31,10 @@ async function call(env: Env, method: string, path: string, body?: unknown) {
   } | null
   if (!res.ok || !json?.success) {
     const why = json?.errors?.map((e) => e.message).join("; ")
-    throw new Error(`Email Routing: ${why || `HTTP ${res.status}`}`)
+    throw Object.assign(
+      new Error(`Email Routing: ${why || `HTTP ${res.status}`}`),
+      { status: res.status }
+    )
   }
   return json.result
 }
@@ -53,6 +56,6 @@ export async function deleteRoutingRule(env: Env, ruleId: string) {
     await call(env, "DELETE", `/${ruleId}`)
   } catch (err) {
     // Already gone (deleted by hand) is fine.
-    if (!String(err).includes("HTTP 404")) throw err
+    if ((err as { status?: number }).status !== 404) throw err
   }
 }
