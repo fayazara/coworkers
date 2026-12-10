@@ -23,7 +23,8 @@ const config = defineConfig({
     agents(),
     cloudflare({ viteEnvironment: { name: "ssr" } }),
     tailwindcss(),
-    tanstackStart(),
+    // Tests sit next to the routes they cover; they are not routes.
+    tanstackStart({ router: { routeFileIgnorePattern: "\\.test\\." } }),
     viteReact(),
   ],
   environments: {

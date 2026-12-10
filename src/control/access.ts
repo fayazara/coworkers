@@ -38,7 +38,12 @@ export async function runOperation<I, O>(
   return op.run(ctx, parsed.data)
 }
 
-const POLICY_RANK: Record<RulePolicy, number> = { block: 0, ask: 1, allow: 2 }
+const POLICY_RANK: Record<RulePolicy, number> = {
+  block: 0,
+  ask: 1,
+  auto: 2,
+  allow: 3,
+}
 
 /**
  * Rules a caller may set: none looser than `rulesOf(caller)`. The user

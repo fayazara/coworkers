@@ -27,7 +27,7 @@ import type { ApiBinding, ReleaseManifest } from "../src/release.ts"
 
 const root = fileURLToPath(new URL("../..", import.meta.url))
 const out = fileURLToPath(new URL("../public/release", import.meta.url))
-const built = join(root, ".cloudflare/output/v0/workers/default")
+const built = join(root, ".cloudflare/output/v1/workers/default")
 
 if (!process.argv.includes("--skip-build")) {
   // COWORKERS_PACKING: build with the defaults, not the packer's own

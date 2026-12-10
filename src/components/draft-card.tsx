@@ -187,9 +187,9 @@ function AskMenu({
   const cls =
     toolName === "send_email" || toolName === "reply_email" ? "email" : "apps"
   const current = bot?.state.rules[cls] ?? DEFAULT_RULES[cls]
-  const asks = current !== "allow"
   const choices = [
     { value: "ask" as const, label: "Ask me each time" },
+    { value: "auto" as const, label: "Ask only when it looks off" },
     {
       value: "allow" as const,
       label:
@@ -208,7 +208,11 @@ function AskMenu({
             type="button"
             className="pressable flex items-center gap-1 rounded-full px-2 py-1 text-[13px] text-kumo-subtle hover:text-kumo-default"
           >
-            {asks ? "Asks first" : "Won't ask next time"}
+            {current === "allow"
+              ? "Won't ask next time"
+              : current === "auto"
+                ? "Auto next time"
+                : "Asks first"}
             <CaretDownIcon size={14} />
           </button>
         )}
@@ -218,7 +222,12 @@ function AskMenu({
           <DropdownMenu.Item
             key={choice.value}
             icon={
-              (choice.value === "allow") === !asks ? <CheckIcon /> : <span />
+              choice.value === current ||
+              (choice.value === "ask" && current === "block") ? (
+                <CheckIcon />
+              ) : (
+                <span />
+              )
             }
             onClick={() =>
               void bot?.agent?.stub.updateSettings({

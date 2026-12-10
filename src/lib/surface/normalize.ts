@@ -530,7 +530,7 @@ export function normalizeLayout(input: unknown): Normalized<SurfaceLayout> {
         })
       }
     }
-    if (layout.nodes[id]) {
+    if (Object.hasOwn(layout.nodes, id)) {
       ctx.problems.push({
         path: `${path}/id`,
         message: `The id "${id}" is used twice.`,

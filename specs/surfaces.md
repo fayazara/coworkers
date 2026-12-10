@@ -58,7 +58,7 @@ ideas. We are not adopting the protocol or its libraries:
 - **zod 3.** Catalog schemas must be zod 3 to compose with theirs. We are on
   zod 4.
 - **The hard parts are ours anyway.** Storing surfaces on a Durable Object,
-  Desk pinning, actions into Think turns and rendering while tool input
+  Desk pinning, actions into bot turns and rendering while tool input
   streams are not covered by A2UI.
 
 What we borrow: surfaces with ids that update in place, layout separate from

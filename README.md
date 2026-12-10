@@ -12,7 +12,7 @@ it hands you its browser.
 > caution.
 
 > [!NOTE]
-> `@cloudflare/think`, `@cloudflare/computer`, the `cf` CLI and the
+> The Pi harness (`agents/harness/pi`), `@cloudflare/computer`, the `cf` CLI and the
 > Cloudflare Vite plugin 2.0 are preview or beta. Expect breaking changes.
 
 ## The big picture
@@ -171,7 +171,7 @@ flowchart LR
 | Layer      | What we use                                                   |
 | ---------- | ------------------------------------------------------------- |
 | Runtime    | Cloudflare Workers, Durable Objects (SQLite)                  |
-| Agents     | `agents` SDK, `@cloudflare/think`, `@cloudflare/computer`     |
+| Agents     | `agents` SDK + Pi harness, `@cloudflare/computer`             |
 | Models     | Workers AI, or any provider through AI Gateway                |
 | Browser    | Browser Run: Chromium, Live View, Kitesurf                    |
 | Sandboxing | Dynamic Workers (shell, scripts, bot-built app servers)       |
@@ -359,7 +359,8 @@ src/
     teach.ts          records a demo in the browser
     skill-fetch.ts    reads pasted commands, finds skills on GitHub and sites
     skill-store.ts    installed skills, on the hub
-    skill-sources.ts  the skills each bot can use, for Think
+    skill-sources.ts  the skills each bot can use, for Pi
+    pi/               Pi harness glue: permission gate, auto mode, transcript
     secrets.ts        credentials the bot never sees
     guards.ts         stops runaway loops
     memory.ts         memory helpers

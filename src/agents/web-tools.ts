@@ -2,7 +2,7 @@
  * The bot's stateless Browser Run tools: Quick Actions (markdown, extract,
  * links, scrape, screenshot, pdf) and, when an API token is configured,
  * crawl. `browser_execute` (a real, persistent session) lives in
- * `@cloudflare/think/tools/browser`.
+ * `agents/browser/ai`.
  *
  * These replace the stock Quick Action tools from `agents/browser/ai` so that:
  * - long results are saved to a file with an outline, not cut off,

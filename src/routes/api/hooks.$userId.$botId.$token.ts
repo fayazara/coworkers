@@ -32,7 +32,8 @@ export const Route = createFileRoute("/api/hooks/$userId/$botId/$token")({
           return Response.json({ error: "Not found" }, { status: 404 })
         }
         const body = await request.text()
-        if (body.length > MAX_BODY_BYTES) {
+        // Bytes, not characters: a chunked body has no Content-Length.
+        if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) {
           return Response.json({ error: "Payload too large" }, { status: 413 })
         }
         const url = new URL(request.url)

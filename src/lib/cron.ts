@@ -11,18 +11,21 @@ interface Field {
 
 function parseField(spec: string, min: number, max: number): Field | null {
   const values = new Set<number>()
+  const inRange = (v: number) => Number.isInteger(v) && v >= min && v <= max
   for (const part of spec.split(",")) {
-    const [range, stepText] = part.split("/")
+    const [range, stepText, extra] = part.split("/")
+    if (!range || extra !== undefined || stepText === "") return null
     const step = stepText === undefined ? 1 : Number(stepText)
     if (!Number.isInteger(step) || step < 1) return null
     let from = min
     let to = max
     if (range !== "*") {
-      const [a, b] = range.split("-").map(Number)
-      if (!Number.isInteger(a)) return null
+      const bounds = range.split("-")
+      if (bounds.length > 2 || bounds.some((b) => !/^\d+$/.test(b))) return null
+      const [a, b] = bounds.map(Number)
       from = a
       to = b === undefined ? (stepText === undefined ? a : max) : b
-      if (!Number.isInteger(to)) return null
+      if (!inRange(from) || !inRange(to) || from > to) return null
     }
     for (let v = from; v <= to; v += step) values.add(v)
   }
@@ -45,8 +48,10 @@ export function parseCron(expr: string): Cron | null {
   const hour = parseField(raw[1], 0, 23)
   const dom = parseField(raw[2], 1, 31)
   const month = parseField(raw[3], 1, 12)
-  const dow = parseField(raw[4].replace(/\b7\b/g, "0"), 0, 6)
+  // Sunday is 0 or 7, so "1-7" is Monday through Sunday.
+  const dow = parseField(raw[4], 0, 7)
   if (!minute || !hour || !dom || !month || !dow) return null
+  if (dow.values.delete(7)) dow.values.add(0)
   return { minute, hour, dom, month, dow, raw }
 }
 
@@ -100,10 +105,25 @@ function single(field: Field) {
   return field.values.size === 1 ? [...field.values][0] : null
 }
 
-function localTime(hourUtc: number, minute: number) {
+function atUtc(hourUtc: number, minute: number) {
   const d = new Date()
   d.setUTCHours(hourUtc, minute, 0, 0)
-  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+  return d
+}
+
+function localTime(hourUtc: number, minute: number) {
+  return atUtc(hourUtc, minute).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  })
+}
+
+/** How many days the viewer's clock is ahead of UTC at this time: -1, 0 or 1. */
+function dayShift(hourUtc: number, minute: number) {
+  const d = atUtc(hourUtc, minute)
+  const local = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())
+  const utc = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+  return Math.round((local - utc) / 86_400_000)
 }
 
 /** "Every 10 minutes", "Weekdays at 8:00 AM", or null when it is unusual. */
@@ -123,7 +143,11 @@ export function describeCron(cron: Cron): string | null {
         : `Every hour at :${String(minute).padStart(2, "0")}`
     }
     const hourStep = /^\*\/(\d+)$/.exec(h)
-    if (minute !== null && hourStep) return `Every ${hourStep[1]} hours`
+    if (minute !== null && hourStep) {
+      return minute === 0
+        ? `Every ${hourStep[1]} hours`
+        : `Every ${hourStep[1]} hours at :${String(minute).padStart(2, "0")}`
+    }
   }
 
   const minute = single(cron.minute)
@@ -132,7 +156,12 @@ export function describeCron(cron: Cron): string | null {
     .map((hour) => localTime(hour, minute))
     .join(", ")
 
-  const days = [...cron.dow.values].sort()
+  // Days are UTC days: name the viewer's, which differ when the time
+  // crosses midnight in their zone.
+  const shifts = new Set([...cron.hour.values].map((h) => dayShift(h, minute)))
+  if (shifts.size > 1 && !cron.dow.any) return null
+  const shift = [...shifts][0] ?? 0
+  const days = [...cron.dow.values].map((d) => (d + shift + 7) % 7).sort()
   let when: string
   if (cron.dow.any) when = "Every day"
   else if (days.join() === "1,2,3,4,5") when = "Weekdays"

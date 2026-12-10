@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.json",
+  "include": ["**/*.ts", "../../.cloudflare/types/**/*.d.ts"],
+  "exclude": ["node_modules"],
+  "compilerOptions": {
+    "types": ["node", "vite/client"],
+    "paths": { "@/*": ["../../src/*"] }
+  }
+}

@@ -7,7 +7,7 @@
     "prettier.config.js",
     "vite.config.js"
   ],
-  "exclude": ["node_modules", "installer"],
+  "exclude": ["node_modules", "installer", "video", "artifacts-video"],
 
   "compilerOptions": {
     "target": "ES2022",

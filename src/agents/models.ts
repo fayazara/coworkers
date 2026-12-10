@@ -1,6 +1,7 @@
 import { createAI } from "agents/models/ai-sdk"
+import { createAI as createPiAI } from "agents/models/pi-ai"
 import type { CloudflareLanguageModelId } from "agents/models/ai-sdk"
-import { DEFAULT_MODEL_SETTINGS, providerOf } from "@/lib/models"
+import { currentModel, DEFAULT_MODEL_SETTINGS, providerOf } from "@/lib/models"
 import type { DeploymentModels, ModelSettings } from "@/lib/models"
 
 type ModelEnv = Pick<
@@ -34,8 +35,8 @@ export function pickModel(
   background: boolean
 ) {
   const chat = botModel || settings.chat || env.MODEL
-  if (!background) return chat
-  return settings.background || env.BACKGROUND_MODEL?.trim() || chat
+  if (!background) return currentModel(chat)
+  return currentModel(settings.background || env.BACKGROUND_MODEL?.trim() || chat)
 }
 
 /**
@@ -69,4 +70,37 @@ export function languageModel(
     ...(fallback ? { fallback } : {}),
     ...(options.metadata ? { metadata: options.metadata } : {}),
   })
+}
+
+/**
+ * Pi's provider over the same gateway: what bots run their turns on.
+ * `metadata` lands on every gateway log entry of this instance's calls.
+ */
+export function piAI(env: ModelEnv, metadata?: Record<string, string>) {
+  return createPiAI({
+    binding: env.AI,
+    id: gatewayId(env),
+    ...(metadata ? { metadata } : {}),
+  })
+}
+
+/**
+ * The model a failed turn on `modelId` is retried on: the deployment's
+ * Workers AI FALLBACK_MODEL, for a third-party model, when the account has
+ * fallback on. Pi stores only a model's id with the session, so the retry
+ * is the bot's to make (see BotAgent's run end).
+ */
+export function fallbackFor(
+  env: ModelEnv,
+  settings: ModelSettings | undefined,
+  modelId: string
+): string | null {
+  const safety = env.FALLBACK_MODEL?.trim() ?? ""
+  const on = (settings ?? DEFAULT_MODEL_SETTINGS).fallback
+  return on &&
+    providerOf(modelId) !== "workers-ai" &&
+    providerOf(safety) === "workers-ai" &&
+    safety !== modelId
+    ? safety
+    : null
 }

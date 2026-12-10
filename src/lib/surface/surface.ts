@@ -542,11 +542,17 @@ export function surfaceEndsStep(step: StepLike | undefined): boolean {
   if (step.toolResults.length !== step.toolCalls.length) return false
   return step.toolResults
     .filter((result) => writes.has(result.toolName))
-    .every((result) => {
-      const output = result.output as SurfaceToolOutput | undefined
-      return (
-        output?.ok === true &&
-        (output.surface.status === "closed" || !showsWorkUnderway(output.surface))
-      )
-    })
+    .every((result) => surfaceDone(result.output))
+}
+
+/**
+ * One show_surface or update_surface result that can stand as the reply:
+ * it worked, and the surface is closed or shows no work still underway.
+ */
+export function surfaceDone(output: unknown): boolean {
+  const out = output as SurfaceToolOutput | undefined
+  return (
+    out?.ok === true &&
+    (out.surface.status === "closed" || !showsWorkUnderway(out.surface))
+  )
 }

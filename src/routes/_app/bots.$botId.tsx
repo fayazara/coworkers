@@ -18,7 +18,7 @@ import {
   useSearch,
 } from "@tanstack/react-router"
 import { useAgent } from "agents/react"
-import { useAgentChat } from "@cloudflare/think/react"
+import { useBotThread } from "@/lib/use-bot-thread"
 import { Button } from "@cloudflare/kumo/components/button"
 import { Tooltip } from "@cloudflare/kumo/components/tooltip"
 import { GearSixIcon, ComputerIcon } from "@/components/icons"
@@ -55,21 +55,6 @@ import type {
   MessageQuote,
   Reaction,
 } from "@/lib/types"
-
-interface ApprovalResponse {
-  id: string
-  approved: boolean
-  reason?: string
-}
-
-/** The newest reply has a card answered here that the server has not run. */
-function batchAnswered(messages: UIMessage[]) {
-  const last = messages.at(-1)
-  if (last?.role !== "assistant") return false
-  return last.parts.some(
-    (p) => "state" in p && p.state === "approval-responded"
-  )
-}
 
 export const Route = createFileRoute("/_app/bots/$botId")({
   loader: async ({ params }) => {
@@ -351,13 +336,9 @@ function LiveBot({
     name: botInstanceName(hub.viewer.id, botId),
   })
   const state = agent.state ?? initialState
-  // The loader already has the history, and the socket sends it on connect.
-  // By default the hook fetches it a third time and suspends until it lands.
-  const chat = useAgentChat({
-    agent,
-    getInitialMessages: null,
-    messages: initialMessages,
-  })
+  // The loader already has the history; the socket sends it again on
+  // connect, then each change.
+  const chat = useBotThread(agent, initialMessages)
   useEffect(() => {
     rememberBot(botId, { state, messages: chat.messages })
   }, [botId, state, chat.messages])
@@ -450,43 +431,13 @@ function LiveBot({
     [agent]
   )
 
-  // The model can ask (ask_user, a hand-off, an approval) in the same step
-  // as a tool that is still running. Answering then makes the server go on
-  // mid-stream, and the client loses that tool's result ("No tool invocation
-  // found"). Hold answers until the step is over. Once one card of a reply
-  // is answered, though, the chat stays busy waiting for the server, which
-  // waits for the rest of the cards, so those go straight through.
-  const holding = busy && !batchAnswered(chat.messages)
-  const holdingRef = useRef(holding)
-  holdingRef.current = holding
-  const heldAnswers = useRef(new Map<string, ApprovalResponse>())
+  // Pi parks a call on its card and runs the rest of the round, so an
+  // answer can go straight through, mid-turn or not.
   const onApproval = useCallback<OnApproval>(
-    (id, approved, reason) => {
-      if (holdingRef.current) {
-        heldAnswers.current.set(id, { id, approved, reason })
-      } else void chat.addToolApprovalResponse({ id, approved, reason })
-    },
+    (id, approved, reason) =>
+      void chat.addToolApprovalResponse({ id, approved, reason }),
     [chat]
   )
-  useEffect(() => {
-    if (holding || heldAnswers.current.size === 0) return
-    // Skip any answered elsewhere (the Desk) while they were held.
-    const waiting = new Set(
-      chat.messages.flatMap((m) =>
-        m.parts.flatMap((p) => {
-          const part = p as { state?: string; approval?: { id?: string } }
-          return part.state === "approval-requested" && part.approval?.id
-            ? [part.approval.id]
-            : []
-        })
-      )
-    )
-    const answers = [...heldAnswers.current.values()]
-    heldAnswers.current.clear()
-    for (const answer of answers) {
-      if (waiting.has(answer.id)) void chat.addToolApprovalResponse(answer)
-    }
-  }, [holding, chat])
 
   const onProvideSecret = useCallback(
     (toolCallId: string, value: string) =>

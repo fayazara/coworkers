@@ -1,21 +1,39 @@
-import type { skills } from "@cloudflare/think"
-import type { BotSkillCatalog, Skill } from "@/lib/types"
+import {
+  SkillResourceNotFoundError,
+  SkillSourceError,
+  parseSkillName,
+  parseSkillResourcePath,
+} from "agents/skills"
+import type {
+  InvalidSkill,
+  ListedSkill,
+  Skill,
+  SkillName,
+  SkillResourceInfo,
+  SkillSource,
+} from "agents/skills"
+import type { BotSkillCatalog, Skill as LearnedSkill } from "@/lib/types"
 import { parseSkillMd } from "./skill-fetch"
 
 /**
- * Where a bot's skills come from, for Think's `getSkills()`. Think lists
- * these before every turn and only loads a skill the model activates.
+ * Where a bot's skills come from, as `agents/skills` sources. The Pi
+ * harness's `skills()` lists them each turn, puts their names and
+ * descriptions in the prompt, and gives the model the activation tools.
  *
- * Neither source reads a folder. Think's workspace source would make any
- * file written there a skill on the next turn, and a bot's shell has the
+ * Neither source reads a folder. A workspace source would make any file
+ * written there a skill on the next turn, and a bot's shell has the
  * internet, so it could fetch one in without the user seeing it.
  */
 
-type SkillSource = skills.SkillSource
-type SkillContent = NonNullable<Awaited<ReturnType<SkillSource["load"]>>>
-type SkillResource = NonNullable<
-  Awaited<ReturnType<NonNullable<SkillSource["readResource"]>>>
->
+type ResourceKind = SkillResourceInfo["kind"]
+
+/** A skill's instructions and files, as the hub serves them. */
+export interface SkillContent {
+  name: string
+  description: string
+  body: string
+  resources?: { path: string; kind: ResourceKind; size?: number }[]
+}
 
 /** What a bot needs from the hub for the skills it may use. */
 export interface InstalledSkillsPort {
@@ -25,7 +43,33 @@ export interface InstalledSkillsPort {
     botId: string,
     name: string,
     path: string
-  ): Promise<SkillResource | null>
+  ): Promise<{ path: string; kind: ResourceKind; content: string } | null>
+}
+
+function skillOf(name: SkillName, description: string, body: string): Skill {
+  return {
+    name,
+    description,
+    metadata: {},
+    allowedTools: [],
+    extraFields: {},
+    body,
+  }
+}
+
+function resourcesOf(content: SkillContent): SkillResourceInfo[] {
+  const out: SkillResourceInfo[] = []
+  for (const r of content.resources ?? []) {
+    const path = parseSkillResourcePath(r.path)
+    if (!path.ok) continue
+    out.push({
+      path: path.value,
+      kind: r.kind,
+      encoding: "text",
+      ...(r.size !== undefined ? { size: r.size } : {}),
+    })
+  }
+  return out
 }
 
 /** What the user installed for this bot or for every bot. Hub-side scoping. */
@@ -33,49 +77,88 @@ export function installedSkillSource(
   hub: () => Promise<InstalledSkillsPort>,
   botId: string
 ): SkillSource {
-  let fingerprint = ""
+  // Bodies only change with the catalog's fingerprint.
+  let cached: { fingerprint: string; skills: ListedSkill[]; invalid: InvalidSkill[] } | null =
+    null
   return {
     id: "installed",
-    get fingerprint() {
-      return fingerprint
-    },
     async list() {
-      const catalog = await (await hub()).skillCatalog(botId)
-      fingerprint = catalog.fingerprint
-      return catalog.skills
+      try {
+        const port = await hub()
+        const catalog = await port.skillCatalog(botId)
+        if (cached?.fingerprint === catalog.fingerprint) {
+          return { ok: true, value: { skills: cached.skills, invalid: cached.invalid } }
+        }
+        const skills: ListedSkill[] = []
+        const invalid: InvalidSkill[] = []
+        for (const entry of catalog.skills) {
+          const name = parseSkillName(entry.name)
+          if (!name.ok) {
+            invalid.push({ location: `installed:${entry.name}`, error: name.error })
+            continue
+          }
+          const content = await port.skillContent(botId, entry.name)
+          if (!content) continue
+          skills.push({
+            skill: skillOf(name.value, content.description, content.body),
+            resources: resourcesOf(content),
+            location: `installed:${entry.name}`,
+          })
+        }
+        cached = { fingerprint: catalog.fingerprint, skills, invalid }
+        return { ok: true, value: { skills, invalid } }
+      } catch (err) {
+        return { ok: false, error: new SkillSourceError("installed", "list", err) }
+      }
     },
-    load: async (name) => (await hub()).skillContent(botId, name),
-    readResource: async (name, path) =>
-      (await hub()).skillResource(botId, name, path),
+    async readResource(skill, path) {
+      try {
+        const resource = await (await hub()).skillResource(botId, skill, path)
+        if (!resource) {
+          return { ok: false, error: new SkillResourceNotFoundError(skill, path) }
+        }
+        return {
+          ok: true,
+          value: { path, kind: resource.kind, encoding: "text", content: resource.content },
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: new SkillSourceError("installed", "read-resource", err),
+        }
+      }
+    },
   }
 }
 
 /** Skills this bot saved with save_skill. The list is its state, not a folder. */
 export function learnedSkillSource(
-  saved: () => Skill[],
+  saved: () => LearnedSkill[],
   read: (path: string) => Promise<string | null>
 ): SkillSource {
-  const find = (name: string) => saved().find((s) => s.slug === name)
   return {
     id: "learned",
-    get fingerprint() {
-      return saved()
-        .map((s) => `${s.slug}:${s.description}`)
-        .sort()
-        .join("|")
-    },
-    list: async () =>
-      saved().map((s) => ({ name: s.slug, description: s.description })),
-    async load(name) {
-      const skill = find(name)
-      if (!skill) return null
-      const raw = await read(learnedSkillPath(skill.slug))
-      if (raw === null) return null
-      return {
-        name: skill.slug,
-        description: skill.description,
-        body: parseSkillMd(raw)?.body ?? raw,
+    async list() {
+      const skills: ListedSkill[] = []
+      const invalid: InvalidSkill[] = []
+      for (const entry of saved()) {
+        const name = parseSkillName(entry.slug)
+        if (!name.ok) {
+          invalid.push({ location: learnedSkillPath(entry.slug), error: name.error })
+          continue
+        }
+        const raw = await read(learnedSkillPath(entry.slug))
+        if (raw === null) continue
+        skills.push({
+          skill: skillOf(name.value, entry.description, parseSkillMd(raw)?.body ?? raw),
+          resources: [],
+          location: learnedSkillPath(entry.slug),
+        })
       }
+      return { ok: true, value: { skills, invalid } }
+    },
+    async readResource(skill, path) {
+      return { ok: false, error: new SkillResourceNotFoundError(skill, path) }
     },
   }
 }
@@ -85,9 +168,9 @@ export function learnedSkillPath(slug: string) {
 }
 
 /** A resource's kind, from the folders the Agent Skills format names. */
-export function resourceKind(path: string) {
-  if (path.startsWith("scripts/")) return "script" as const
-  if (path.startsWith("references/")) return "reference" as const
-  if (path.startsWith("assets/")) return "asset" as const
-  return "file" as const
+export function resourceKind(path: string): ResourceKind {
+  if (path.startsWith("scripts/")) return "script"
+  if (path.startsWith("references/")) return "reference"
+  if (path.startsWith("assets/")) return "asset"
+  return "file"
 }

@@ -535,7 +535,10 @@ export type ComponentType = keyof typeof CATALOG
 export const COMPONENT_TYPES = Object.keys(CATALOG) as ComponentType[]
 
 export function componentSpec(type: string): ComponentSpec | undefined {
-  return (CATALOG as Record<string, ComponentSpec>)[type]
+  // Own keys only: "constructor" or "__proto__" are not components.
+  return Object.hasOwn(CATALOG, type)
+    ? (CATALOG as Record<string, ComponentSpec>)[type]
+    : undefined
 }
 
 /** Common wrong names models reach for, and what to use instead. */

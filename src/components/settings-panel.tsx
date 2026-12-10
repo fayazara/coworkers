@@ -78,6 +78,7 @@ function formatAgo(at: number) {
 
 const POLICY_LABELS: Record<RulePolicy, string> = {
   allow: "Allow",
+  auto: "Auto",
   ask: "Ask first",
   block: "Block",
 }
@@ -442,7 +443,7 @@ function Rules() {
   return (
     <Group
       title="Rules"
-      hint="“Ask first” pauses the work and shows an approval card. In background work nobody can approve, so those actions are skipped and reported instead."
+      hint="“Auto” has a second model check each action against what you asked for: it goes ahead when it plainly fits, and asks you (or, in background work, skips and reports) when it does not. “Ask first” shows an approval card every time. In background work nobody can approve, so those actions are skipped and reported instead."
     >
       {ACTION_CLASSES.filter(
         // Only bots that may manage others have a use for this rule.

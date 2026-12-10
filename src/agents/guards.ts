@@ -1,4 +1,4 @@
-import type { ModelMessage, ToolResultPart } from "ai"
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai"
 
 /**
  * Guards that keep a turn from going off the rails. Pure helpers, so they can
@@ -134,120 +134,78 @@ const PAGE_TOOLS = new Set([
   "browser_links",
 ])
 
-type ToolOutput = ToolResultPart["output"]
+type ToolResult = ToolResultMessage
+type Content = ToolResult["content"]
 
-function outputText(output: ToolOutput): string | null {
-  switch (output.type) {
-    case "text":
-    case "error-text":
-      return output.value
-    case "json":
-    case "error-json":
-      return JSON.stringify(output.value) ?? ""
-    case "content":
-      return output.value
-        .map((part) => (part.type === "text" ? part.text : ""))
-        .join("\n")
-    default:
-      return null
-  }
+function contentText(content: Content): string {
+  return content
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .join("\n")
 }
 
-function isImage(part: { type: string; mediaType?: string }) {
-  return part.type === "file" && (part.mediaType ?? "").startsWith("image")
-}
-
-function shortened(output: ToolOutput, keep: number, note: string): ToolOutput {
-  const text = outputText(output)
-  if (text === null) return output
-  const type =
-    output.type === "error-text" || output.type === "error-json"
-      ? "error-text"
-      : "text"
-  return { type, value: `${text.slice(0, keep)}\n\n${note}` }
+function shortened(content: Content, keep: number, note: string): Content {
+  return [
+    { type: "text", text: `${contentText(content).slice(0, keep)}\n\n${note}` },
+  ]
 }
 
 /**
- * What the model sees of tool results on the next step of a long turn:
+ * What the model sees of tool results on the next request of a long turn:
  * - every result is capped at MAX_TOOL_RESULT_CHARS, with a marker
  * - only the newest KEEP_PAGE_RESULTS large page results stay whole
  * - only the newest KEEP_IMAGES screenshots stay; older ones become a note
  * The stored transcript and the UI keep everything. Deterministic, so the
- * same history is shaped the same way on every step and stays cacheable.
+ * same history is shaped the same way on every request and stays cacheable.
  */
 export function shapeToolResults(
-  messages: ModelMessage[]
-): ModelMessage[] | null {
-  const results: { m: number; p: number; part: ToolResultPart }[] = []
-  messages.forEach((message, m) => {
-    if (message.role !== "tool") return
-    message.content.forEach((part, p) => {
-      if (part.type === "tool-result") results.push({ m, p, part })
-    })
-  })
-  if (results.length === 0) return null
-
-  const replace = new Map<string, ToolOutput>()
+  messages: readonly Message[]
+): Message[] | null {
+  const replace = new Map<number, Content>()
   let pages = 0
   let images = 0
-  for (let i = results.length - 1; i >= 0; i--) {
-    const { m, p, part } = results[i]
-    let output = part.output
-    if (output.type === "content") {
-      const value = output.value.map((item) => {
-        if (!isImage(item)) return item
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role !== "toolResult") continue
+    let content = message.content
+    if (content.some((part) => part.type === "image")) {
+      const kept = content.map((part) => {
+        if (part.type !== "image") return part
         images++
         return images > KEEP_IMAGES
           ? {
               type: "text" as const,
               text: "[Earlier screenshot removed to save context. Take a new one if you need to see the page.]",
             }
-          : item
+          : part
       })
-      if (
-        value.some(
-          (item, j) => item !== (output as { value: unknown[] }).value[j]
-        )
-      ) {
-        output = { ...output, value }
-      }
+      if (kept.some((part, j) => part !== content[j])) content = kept
     }
-    const text = outputText(output)
-    if (
-      text !== null &&
-      PAGE_TOOLS.has(part.toolName) &&
-      text.length > PAGE_RESULT_MIN_CHARS
-    ) {
+    const text = contentText(content)
+    if (PAGE_TOOLS.has(message.toolName) && text.length > PAGE_RESULT_MIN_CHARS) {
       pages++
       if (pages > KEEP_PAGE_RESULTS) {
-        output = shortened(
-          output,
+        content = shortened(
+          content,
           SHORTENED_CHARS,
           "[Earlier page result shortened after you read it. What you concluded from it stands. Run the tool again only if you need the rest.]"
         )
       }
     }
-    const capped = outputText(output)
-    if (capped !== null && capped.length > MAX_TOOL_RESULT_CHARS) {
-      output = shortened(
-        output,
+    const capped = contentText(content)
+    if (capped.length > MAX_TOOL_RESULT_CHARS) {
+      content = shortened(
+        content,
         MAX_TOOL_RESULT_CHARS,
         `[Truncated: this result had ${capped.length} characters and only the first ${MAX_TOOL_RESULT_CHARS} are shown. Narrow the request, or write the output to a file and grep it.]`
       )
     }
-    if (output !== part.output) replace.set(`${m}:${p}`, output)
+    if (content !== message.content) replace.set(i, content)
   }
   if (replace.size === 0) return null
-
-  return messages.map((message, m) => {
-    if (message.role !== "tool") return message
-    let changed = false
-    const content = message.content.map((part, p) => {
-      const output = replace.get(`${m}:${p}`)
-      if (!output || part.type !== "tool-result") return part
-      changed = true
-      return { ...part, output }
-    })
-    return changed ? { ...message, content } : message
+  return messages.map((message, i) => {
+    const content = replace.get(i)
+    return content && message.role === "toolResult"
+      ? { ...message, content }
+      : message
   })
 }

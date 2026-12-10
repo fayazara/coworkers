@@ -78,22 +78,6 @@ export const MODELS: ModelInfo[] = [
     price: [0.3, 1.2],
   },
   {
-    id: "@cf/deepseek-ai/deepseek-v4-pro-0813",
-    provider: "workers-ai",
-    name: "DeepSeek V4 Pro",
-    blurb: "Stronger reasoning",
-    context: 1_048_576,
-    price: [1.32, 3.96],
-  },
-  {
-    id: "@cf/moonshotai/kimi-k2.7-code",
-    provider: "workers-ai",
-    name: "Kimi K2.7 Code",
-    blurb: "Agentic coding",
-    context: 262_144,
-    price: [0.95, 4],
-  },
-  {
     id: "@cf/zai-org/glm-5.3",
     provider: "workers-ai",
     name: "GLM 5.3",
@@ -102,12 +86,12 @@ export const MODELS: ModelInfo[] = [
     price: [1.4, 4.4],
   },
   {
-    id: "@cf/zai-org/glm-5.3-flash",
+    id: "@cf/google/gemma-4-26b-a4b-it",
     provider: "workers-ai",
-    name: "GLM 5.3 Flash",
+    name: "Gemma 4 26B",
     blurb: "Cheap background work",
-    context: 1_048_576,
-    price: [0.15, 0.5],
+    context: 256_000,
+    price: [0.1, 0.3],
   },
   {
     id: "@cf/qwen/qwen3.8-27b",
@@ -229,6 +213,26 @@ export function providerOf(modelId: string): ProviderId | null {
   if (modelId.startsWith("@cf/")) return "workers-ai"
   const prefix = modelId.split("/")[0]
   return PROVIDERS.some((p) => p.id === prefix) ? (prefix as ProviderId) : null
+}
+
+/**
+ * Workers AI models Cloudflare retired (they answer 410 Gone), each with
+ * the model that takes its place. Accounts and bots may still have one
+ * saved; `currentModel` swaps it before a turn runs.
+ */
+const RETIRED: Record<string, string> = {
+  "@cf/deepseek-ai/deepseek-v4-pro-0813": "@cf/zai-org/glm-5.3",
+  "@cf/moonshotai/kimi-k2.7-code": "@cf/zai-org/glm-5.3",
+  "@cf/zai-org/glm-5.3-flash": "@cf/google/gemma-4-26b-a4b-it",
+  "@cf/deepseek-ai/deepseek-v4-flash-0731":
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+  "@cf/moonshotai/kimi-k2.6": "@cf/zai-org/glm-5.3",
+  "@cf/zai-org/glm-5.2": "@cf/zai-org/glm-5.3",
+}
+
+/** `modelId`, or what replaced it if Cloudflare retired it. */
+export function currentModel(modelId: string): string {
+  return RETIRED[modelId] ?? modelId
 }
 
 export function modelInfo(modelId: string): ModelInfo | undefined {
