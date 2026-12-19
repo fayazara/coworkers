@@ -101,6 +101,17 @@ export const INTEGRATIONS: Integration[] = [
     key: { header: "x-api-key", getKey: "https://dashboard.exa.ai/api-keys" },
   },
   {
+    id: "health-vietnam",
+    name: "Health Vietnam",
+    description:
+      "Search health guides, medical hubs, and WHO Asia-Pacific calculators.",
+    category: "Search and web",
+    site: "healthvietnam.com",
+    docs: "https://github.com/healthvietnam/healthvietnam.com",
+    url: "https://healthvietnam.com/mcp",
+    auth: "none",
+  },
+  {
     id: "firecrawl",
     name: "Firecrawl",
     description: "Search, scrape and crawl sites into clean Markdown.",
